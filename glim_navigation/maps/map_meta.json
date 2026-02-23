@@ -1,0 +1,11 @@
+{
+  "image": "/home/beaver/glim_test/glim_navigation/maps/map.png",
+  "nav_grid": "/home/beaver/glim_test/glim_navigation/maps/nav_grid.npy",
+  "resolution": 0.1,
+  "origin_x": -8.621069052873409,
+  "origin_y": -6.284592110243595,
+  "width": 103,
+  "height": 158,
+  "z_min": 0.1,
+  "z_max": 1.2
+}

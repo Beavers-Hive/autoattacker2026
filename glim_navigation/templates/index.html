@@ -1,0 +1,891 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GLIM Navigation</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --surface: #1a1d27;
+    --border: #2a2d3a;
+    --text: #e4e6eb;
+    --text-dim: #8b8fa3;
+    --accent: #4f8ff7;
+    --accent-hover: #6ba0ff;
+    --danger: #e5534b;
+    --success: #3fb950;
+    --warning: #d29922;
+    --radius: 10px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; height: 100vh; overflow: hidden;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    width: 340px; min-width: 340px;
+    background: var(--surface); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .sidebar-header {
+    padding: 20px; border-bottom: 1px solid var(--border);
+  }
+  .sidebar-header h1 {
+    font-size: 20px; font-weight: 700;
+    background: linear-gradient(135deg, var(--accent), #a78bfa);
+    -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .sidebar-header p { font-size: 12px; color: var(--text-dim); margin-top: 4px; }
+
+  .panel { padding: 16px; border-bottom: 1px solid var(--border); }
+  .panel-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--text-dim); margin-bottom: 10px; font-weight: 600;
+  }
+
+  /* Status badges */
+  .status-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 13px; }
+  .status-dot {
+    width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0;
+  }
+  .status-dot.ok { background: var(--success); box-shadow: 0 0 6px var(--success); }
+  .status-dot.warn { background: var(--warning); }
+  .status-dot.off { background: var(--text-dim); }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 8px 16px; border-radius: 6px; border: none; cursor: pointer;
+    font-size: 13px; font-weight: 500; transition: all 0.15s;
+  }
+  .btn-primary { background: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-danger { background: var(--danger); color: #fff; }
+  .btn-danger:hover { opacity: 0.85; }
+  .btn-outline {
+    background: transparent; color: var(--text); border: 1px solid var(--border);
+  }
+  .btn-outline:hover { border-color: var(--accent); color: var(--accent); }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-group { display: flex; gap: 8px; margin-top: 10px; }
+
+  /* Saved points list */
+  .point-list { max-height: 280px; overflow-y: auto; }
+  .point-item {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 6px; margin-bottom: 4px;
+    background: var(--bg); font-size: 13px; cursor: pointer;
+    transition: background 0.15s;
+  }
+  .point-item:hover { background: #252836; }
+  .point-item .name { font-weight: 500; }
+  .point-item .coords { color: var(--text-dim); font-size: 11px; }
+  .point-item .actions { display: flex; gap: 4px; }
+  .point-item .actions button {
+    background: none; border: none; color: var(--text-dim); cursor: pointer;
+    font-size: 16px; padding: 2px 4px; border-radius: 4px;
+  }
+  .point-item .actions button:hover { color: var(--text); background: var(--border); }
+
+  /* Save dialog */
+  .save-dialog {
+    display: none; padding: 10px; background: var(--bg);
+    border-radius: 8px; margin-top: 8px;
+  }
+  .save-dialog.show { display: block; }
+  .save-dialog input {
+    width: 100%; padding: 8px 10px; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--surface);
+    color: var(--text); font-size: 13px; margin-bottom: 8px;
+  }
+  .save-dialog input:focus { outline: none; border-color: var(--accent); }
+
+  /* Mode selector */
+  .mode-bar {
+    display: flex; background: var(--bg); border-radius: 8px; padding: 3px;
+    margin-bottom: 10px;
+  }
+  .mode-btn {
+    flex: 1; padding: 6px; text-align: center; border-radius: 6px;
+    font-size: 12px; cursor: pointer; color: var(--text-dim); transition: all 0.15s;
+  }
+  .mode-btn.active { background: var(--accent); color: #fff; }
+
+  /* Map area */
+  .map-area { flex: 1; position: relative; overflow: hidden; background: #0a0c12; }
+  #mapCanvas {
+    position: absolute; top: 0; left: 0;
+    cursor: crosshair;
+  }
+
+  /* Map overlay controls */
+  .map-controls {
+    position: absolute; top: 16px; right: 16px; z-index: 10;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .map-ctrl-btn {
+    width: 36px; height: 36px; border-radius: 8px;
+    background: rgba(26,29,39,0.92); border: 1px solid var(--border);
+    color: var(--text); font-size: 18px; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    backdrop-filter: blur(8px); transition: all 0.15s;
+  }
+  .map-ctrl-btn:hover { background: rgba(79,143,247,0.2); border-color: var(--accent); }
+
+  /* Legend */
+  .legend {
+    position: absolute; top: 16px; left: 16px; z-index: 10;
+    background: rgba(26,29,39,0.92); padding: 12px 16px;
+    border-radius: 10px; font-size: 12px;
+    backdrop-filter: blur(8px); border: 1px solid var(--border);
+  }
+  .legend-title { font-weight: 600; margin-bottom: 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--text-dim); }
+  .legend-item { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
+  .legend-swatch {
+    width: 16px; height: 16px; border-radius: 3px; border: 1px solid rgba(255,255,255,0.1);
+    flex-shrink: 0;
+  }
+
+  /* Scale bar */
+  .scale-bar {
+    position: absolute; bottom: 16px; right: 16px; z-index: 10;
+    background: rgba(26,29,39,0.92); padding: 8px 14px;
+    border-radius: 8px; font-size: 11px; color: var(--text-dim);
+    backdrop-filter: blur(8px); border: 1px solid var(--border);
+    display: flex; align-items: center; gap: 10px;
+  }
+  .scale-line {
+    height: 2px; background: var(--text-dim); position: relative;
+  }
+  .scale-line::before, .scale-line::after {
+    content: ''; position: absolute; width: 2px; height: 8px;
+    background: var(--text-dim); top: -3px;
+  }
+  .scale-line::before { left: 0; }
+  .scale-line::after { right: 0; }
+
+  /* Coordinate display */
+  .coord-display {
+    position: absolute; bottom: 16px; left: 16px; z-index: 10;
+    background: rgba(26,29,39,0.92); padding: 8px 14px;
+    border-radius: 8px; font-size: 12px; color: var(--text-dim);
+    backdrop-filter: blur(8px); border: 1px solid var(--border);
+  }
+
+  /* Help tooltip */
+  .help-panel {
+    display: none; position: absolute; top: 60px; right: 16px; z-index: 20;
+    background: rgba(26,29,39,0.96); padding: 16px 20px;
+    border-radius: 10px; font-size: 12px; line-height: 1.8;
+    backdrop-filter: blur(12px); border: 1px solid var(--border);
+    max-width: 260px;
+  }
+  .help-panel.show { display: block; }
+  .help-panel kbd {
+    background: var(--bg); padding: 1px 6px; border-radius: 4px;
+    border: 1px solid var(--border); font-family: inherit; font-size: 11px;
+  }
+
+  /* Toast notifications */
+  .toast-container {
+    position: fixed; top: 16px; right: 50%; transform: translateX(50%); z-index: 1000;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .toast {
+    padding: 12px 20px; border-radius: 8px; font-size: 13px;
+    backdrop-filter: blur(12px); border: 1px solid var(--border);
+    animation: slideIn 0.3s ease; white-space: nowrap;
+  }
+  .toast.success { background: rgba(63,185,80,0.15); border-color: var(--success); }
+  .toast.error { background: rgba(229,83,75,0.15); border-color: var(--danger); }
+  .toast.info { background: rgba(79,143,247,0.15); border-color: var(--accent); }
+  @keyframes slideIn { from { transform: translateY(-20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+</style>
+</head>
+<body>
+
+<div class="sidebar">
+  <div class="sidebar-header">
+    <h1>GLIM Navigation</h1>
+    <p>地図をクリックして目的地を設定 → Navigate</p>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">ステータス</div>
+    <div class="status-row">
+      <span class="status-dot" id="dotPose"></span>
+      <span id="txtPose">ロボット位置: 取得中...</span>
+    </div>
+    <div class="status-row">
+      <span class="status-dot" id="dotNav"></span>
+      <span id="txtNav">ナビゲーション: 待機中</span>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">モード</div>
+    <div class="mode-bar">
+      <div class="mode-btn active" data-mode="goal" onclick="setMode('goal')">目的地</div>
+      <div class="mode-btn" data-mode="start" onclick="setMode('start')">出発地</div>
+      <div class="mode-btn" data-mode="save" onclick="setMode('save')">地点保存</div>
+    </div>
+    <div class="btn-group">
+      <button class="btn btn-primary" id="btnNavigate" onclick="startNavigation()" disabled>ナビ開始</button>
+      <button class="btn btn-outline" id="btnPlan" onclick="planOnly()" disabled>経路確認</button>
+      <button class="btn btn-danger" id="btnStop" onclick="stopNavigation()" disabled>停止</button>
+    </div>
+  </div>
+
+  <div class="panel" style="flex:1; overflow:hidden; display:flex; flex-direction:column;">
+    <div class="panel-title">保存した場所</div>
+    <div class="point-list" id="pointList"></div>
+    <div class="save-dialog" id="saveDialog">
+      <input type="text" id="saveName" placeholder="場所の名前..." onkeydown="if(event.key==='Enter')confirmSave()">
+      <div class="btn-group">
+        <button class="btn btn-primary" onclick="confirmSave()">保存</button>
+        <button class="btn btn-outline" onclick="cancelSave()">キャンセル</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="map-area" id="mapArea">
+  <canvas id="mapCanvas"></canvas>
+
+  <div class="legend" id="legend">
+    <div class="legend-title">地図の見方</div>
+    <div class="legend-item"><div class="legend-swatch" style="background:#1e2a1e;"></div><span>通行可能エリア</span></div>
+    <div class="legend-item"><div class="legend-swatch" style="background:#e5534b;"></div><span>障害物（壁・家具など）</span></div>
+    <div class="legend-item"><div class="legend-swatch" style="background:rgba(229,83,75,0.35);"></div><span>安全マージン</span></div>
+    <div class="legend-item"><div class="legend-swatch" style="background:#0a0c12;"></div><span>未スキャン領域</span></div>
+    <div class="legend-item" style="margin-top:4px;">
+      <div style="width:16px;display:flex;justify-content:center;">
+        <svg width="12" height="14" viewBox="0 0 12 14"><polygon points="6,0 1,12 11,12" fill="#4f8ff7" stroke="#fff" stroke-width="1"/></svg>
+      </div>
+      <span>ロボット位置</span>
+    </div>
+  </div>
+
+  <div class="map-controls">
+    <button class="map-ctrl-btn" onclick="zoomIn()" title="ズームイン">+</button>
+    <button class="map-ctrl-btn" onclick="zoomOut()" title="ズームアウト">−</button>
+    <button class="map-ctrl-btn" onclick="fitMap();draw();" title="全体表示">⊞</button>
+    <button class="map-ctrl-btn" onclick="toggleGrid()" title="グリッド表示切替" id="btnGrid">⊞</button>
+    <button class="map-ctrl-btn" onclick="toggleHelp()" title="操作ヘルプ">?</button>
+  </div>
+
+  <div class="help-panel" id="helpPanel">
+    <div style="font-weight:600;margin-bottom:8px;">操作方法</div>
+    <kbd>クリック</kbd> 目的地/出発地/保存地点を設定<br>
+    <kbd>スクロール</kbd> ズームイン・アウト<br>
+    <kbd>Shift+ドラッグ</kbd> または <kbd>中ボタンドラッグ</kbd> 地図をパン<br>
+    <kbd>右クリック</kbd> メニュー無効<br>
+    <div style="margin-top:8px;color:var(--text-dim);">
+      グリッドの各マスは 1m × 1m です
+    </div>
+  </div>
+
+  <div class="coord-display" id="coordDisplay">x: — y: —</div>
+
+  <div class="scale-bar" id="scaleBar">
+    <div class="scale-line" id="scaleLine" style="width:100px;"></div>
+    <span id="scaleText">1.0 m</span>
+  </div>
+</div>
+
+<div class="toast-container" id="toasts"></div>
+
+<script>
+const canvas = document.getElementById('mapCanvas');
+const ctx = canvas.getContext('2d');
+const mapArea = document.getElementById('mapArea');
+
+let mapImage = null;
+let colorizedImage = null;
+let meta = null;
+let mode = 'goal';
+let goalWorld = null;
+let startWorld = null;
+let currentPath = null;
+let robotPose = null;
+let savedPoints = [];
+let navigating = false;
+let showGrid = true;
+
+let scale = 1;
+let offsetX = 0, offsetY = 0;
+let dragging = false;
+let dragStartX, dragStartY;
+let lastOffsetX, lastOffsetY;
+
+async function init() {
+  const [metaRes, imgBlob, ptsRes] = await Promise.all([
+    fetch('/api/map_meta').then(r => r.json()),
+    fetch('/api/map_image').then(r => r.blob()),
+    fetch('/api/saved_points').then(r => r.json()),
+  ]);
+  meta = metaRes;
+  savedPoints = ptsRes;
+
+  mapImage = new Image();
+  mapImage.onload = () => {
+    colorizedImage = colorizeMap(mapImage);
+    fitMap();
+    draw();
+    renderPointList();
+  };
+  mapImage.src = URL.createObjectURL(imgBlob);
+
+  pollState();
+  setInterval(pollState, 200);
+}
+
+function colorizeMap(img) {
+  const c = document.createElement('canvas');
+  c.width = img.width;
+  c.height = img.height;
+  const cctx = c.getContext('2d');
+  cctx.drawImage(img, 0, 0);
+  const imageData = cctx.getImageData(0, 0, c.width, c.height);
+  const d = imageData.data;
+
+  for (let i = 0; i < d.length; i += 4) {
+    const v = d[i]; // grayscale value
+    if (v >= 250) {
+      // Free space (254) → dark green-tinted area
+      d[i] = 30; d[i+1] = 42; d[i+2] = 30; d[i+3] = 255;
+    } else if (v <= 5) {
+      // Obstacle (0) → bright red
+      d[i] = 229; d[i+1] = 83; d[i+2] = 75; d[i+3] = 255;
+    } else if (v >= 90 && v <= 110) {
+      // Safety margin (100) → semi-transparent red
+      d[i] = 229; d[i+1] = 83; d[i+2] = 75; d[i+3] = 90;
+    } else if (v >= 200 && v <= 210) {
+      // Unknown (205) → dark/transparent
+      d[i] = 10; d[i+1] = 12; d[i+2] = 18; d[i+3] = 255;
+    } else {
+      // Anything else → dark
+      d[i] = 15; d[i+1] = 18; d[i+2] = 25; d[i+3] = 255;
+    }
+  }
+
+  cctx.putImageData(imageData, 0, 0);
+  return c;
+}
+
+function fitMap() {
+  const w = mapArea.clientWidth;
+  const h = mapArea.clientHeight;
+  canvas.width = w;
+  canvas.height = h;
+  if (!mapImage) return;
+  scale = Math.min(w / mapImage.width, h / mapImage.height) * 0.85;
+  offsetX = (w - mapImage.width * scale) / 2;
+  offsetY = (h - mapImage.height * scale) / 2;
+  updateScaleBar();
+}
+
+window.addEventListener('resize', () => { fitMap(); draw(); });
+
+function worldToCanvas(wx, wy) {
+  const px = (wx - meta.origin_x) / meta.resolution;
+  const py = (meta.height - 1) - (wy - meta.origin_y) / meta.resolution;
+  return [px * scale + offsetX, py * scale + offsetY];
+}
+
+function canvasToWorld(cx, cy) {
+  const px = (cx - offsetX) / scale;
+  const py = (cy - offsetY) / scale;
+  const wx = px * meta.resolution + meta.origin_x;
+  const wy = ((meta.height - 1) - py) * meta.resolution + meta.origin_y;
+  return [wx, wy];
+}
+
+function draw() {
+  if (!colorizedImage || !meta) return;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Background
+  ctx.fillStyle = '#0a0c12';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Map image
+  ctx.save();
+  ctx.translate(offsetX, offsetY);
+  ctx.scale(scale, scale);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(colorizedImage, 0, 0);
+  ctx.restore();
+
+  // Grid
+  if (showGrid) drawGrid();
+
+  // Saved points
+  savedPoints.forEach((pt) => {
+    const [cx, cy] = worldToCanvas(pt.x, pt.y);
+    drawMarker(cx, cy, '#a78bfa', 8, pt.name);
+  });
+
+  // Path
+  if (currentPath && currentPath.length > 1) {
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(79,143,247,0.8)';
+    ctx.lineWidth = 3;
+    ctx.lineJoin = 'round';
+    ctx.setLineDash([8, 5]);
+    const [sx, sy] = worldToCanvas(currentPath[0].x, currentPath[0].y);
+    ctx.moveTo(sx, sy);
+    for (let i = 1; i < currentPath.length; i++) {
+      const [px, py] = worldToCanvas(currentPath[i].x, currentPath[i].y);
+      ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Path glow
+    ctx.strokeStyle = 'rgba(79,143,247,0.2)';
+    ctx.lineWidth = 8;
+    ctx.beginPath();
+    const [gsx, gsy] = worldToCanvas(currentPath[0].x, currentPath[0].y);
+    ctx.moveTo(gsx, gsy);
+    for (let i = 1; i < currentPath.length; i++) {
+      const [px, py] = worldToCanvas(currentPath[i].x, currentPath[i].y);
+      ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+  }
+
+  // Start marker
+  if (startWorld) {
+    const [cx, cy] = worldToCanvas(startWorld[0], startWorld[1]);
+    drawMarker(cx, cy, '#3fb950', 10, '出発');
+  }
+
+  // Goal marker
+  if (goalWorld) {
+    const [cx, cy] = worldToCanvas(goalWorld[0], goalWorld[1]);
+    drawPinMarker(cx, cy, '#e5534b', '目的地');
+  }
+
+  // Robot
+  if (robotPose) {
+    const [rx, ry] = worldToCanvas(robotPose.x, robotPose.y);
+
+    // Robot glow
+    ctx.beginPath();
+    ctx.arc(rx, ry, 16, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(79,143,247,0.15)';
+    ctx.fill();
+
+    // Direction arrow
+    ctx.save();
+    ctx.translate(rx, ry);
+    ctx.rotate(-robotPose.yaw + Math.PI / 2);
+    ctx.beginPath();
+    ctx.moveTo(0, -12);
+    ctx.lineTo(-8, 8);
+    ctx.lineTo(0, 4);
+    ctx.lineTo(8, 8);
+    ctx.closePath();
+    ctx.fillStyle = '#4f8ff7';
+    ctx.fill();
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawGrid() {
+  if (!meta) return;
+
+  const gridSpacingM = getGridSpacing();
+  const pixelsPerMeter = scale / meta.resolution;
+  const gridPixels = gridSpacingM * pixelsPerMeter;
+
+  // World-aligned grid
+  const worldLeft = (0 - offsetX) / scale * meta.resolution + meta.origin_x;
+  const worldRight = (canvas.width - offsetX) / scale * meta.resolution + meta.origin_x;
+  const worldTop = ((meta.height - 1) - (0 - offsetY) / scale) * meta.resolution + meta.origin_y;
+  const worldBottom = ((meta.height - 1) - (canvas.height - offsetY) / scale) * meta.resolution + meta.origin_y;
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+  ctx.lineWidth = 1;
+  ctx.font = '10px sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.2)';
+
+  // Vertical lines
+  const xStart = Math.floor(Math.min(worldLeft, worldRight) / gridSpacingM) * gridSpacingM;
+  const xEnd = Math.ceil(Math.max(worldLeft, worldRight) / gridSpacingM) * gridSpacingM;
+  for (let wx = xStart; wx <= xEnd; wx += gridSpacingM) {
+    const [cx] = worldToCanvas(wx, 0);
+    ctx.beginPath();
+    ctx.moveTo(cx, 0);
+    ctx.lineTo(cx, canvas.height);
+    ctx.stroke();
+    ctx.fillText(`${wx.toFixed(1)}m`, cx + 3, canvas.height - 4);
+  }
+
+  // Horizontal lines
+  const yMin = Math.min(worldTop, worldBottom);
+  const yMax = Math.max(worldTop, worldBottom);
+  const yStart = Math.floor(yMin / gridSpacingM) * gridSpacingM;
+  const yEnd = Math.ceil(yMax / gridSpacingM) * gridSpacingM;
+  for (let wy = yStart; wy <= yEnd; wy += gridSpacingM) {
+    const [, cy] = worldToCanvas(0, wy);
+    ctx.beginPath();
+    ctx.moveTo(0, cy);
+    ctx.lineTo(canvas.width, cy);
+    ctx.stroke();
+    ctx.fillText(`${wy.toFixed(1)}m`, 4, cy - 3);
+  }
+
+  ctx.restore();
+}
+
+function getGridSpacing() {
+  const pixelsPerMeter = scale / meta.resolution;
+  const minPixels = 40;
+  const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50];
+  for (const s of steps) {
+    if (s * pixelsPerMeter >= minPixels) return s;
+  }
+  return 50;
+}
+
+function drawMarker(cx, cy, color, r, label) {
+  // Outer glow
+  ctx.beginPath();
+  ctx.arc(cx, cy, r + 4, 0, Math.PI * 2);
+  ctx.fillStyle = color + '33';
+  ctx.fill();
+
+  // Circle
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  if (label) {
+    ctx.font = 'bold 11px sans-serif';
+    const tw = ctx.measureText(label).width;
+    const lx = cx - tw / 2 - 6;
+    const ly = cy - r - 18;
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.beginPath();
+    ctx.roundRect(lx, ly, tw + 12, 18, 4);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, cx, cy - r - 5);
+  }
+}
+
+function drawPinMarker(cx, cy, color, label) {
+  // Pin drop shape
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // Shadow
+  ctx.beginPath();
+  ctx.ellipse(0, 2, 8, 3, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fill();
+
+  // Pin body
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.bezierCurveTo(-14, -16, -14, -32, 0, -32);
+  ctx.bezierCurveTo(14, -32, 14, -16, 0, 0);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Inner circle
+  ctx.beginPath();
+  ctx.arc(0, -20, 5, 0, Math.PI * 2);
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+
+  ctx.restore();
+
+  if (label) {
+    ctx.font = 'bold 11px sans-serif';
+    const tw = ctx.measureText(label).width;
+    const lx = cx - tw / 2 - 6;
+    const ly = cy - 50;
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    ctx.beginPath();
+    ctx.roundRect(lx, ly, tw + 12, 18, 4);
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, cx, cy - 37);
+  }
+}
+
+function updateScaleBar() {
+  if (!meta) return;
+  const pixelsPerMeter = scale / meta.resolution;
+  const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20];
+  let barM = 1;
+  for (const s of steps) {
+    if (s * pixelsPerMeter >= 50 && s * pixelsPerMeter <= 200) { barM = s; break; }
+  }
+  const barPx = barM * pixelsPerMeter;
+  document.getElementById('scaleLine').style.width = barPx + 'px';
+  document.getElementById('scaleText').textContent = barM >= 1 ? `${barM} m` : `${(barM*100).toFixed(0)} cm`;
+}
+
+// Mouse events
+canvas.addEventListener('mousedown', (e) => {
+  if (e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey)) {
+    dragging = true;
+    dragStartX = e.clientX;
+    dragStartY = e.clientY;
+    lastOffsetX = offsetX;
+    lastOffsetY = offsetY;
+    canvas.style.cursor = 'grabbing';
+    e.preventDefault();
+  }
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  if (dragging) {
+    offsetX = lastOffsetX + (e.clientX - dragStartX);
+    offsetY = lastOffsetY + (e.clientY - dragStartY);
+    draw();
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  const [wx, wy] = canvasToWorld(e.clientX - rect.left, e.clientY - rect.top);
+  document.getElementById('coordDisplay').textContent = `x: ${wx.toFixed(2)} m  y: ${wy.toFixed(2)} m`;
+});
+
+canvas.addEventListener('mouseup', () => {
+  if (dragging) {
+    dragging = false;
+    canvas.style.cursor = 'crosshair';
+  }
+});
+
+canvas.addEventListener('click', (e) => {
+  if (!meta) return;
+  const rect = canvas.getBoundingClientRect();
+  const [wx, wy] = canvasToWorld(e.clientX - rect.left, e.clientY - rect.top);
+
+  if (mode === 'goal') {
+    goalWorld = [wx, wy];
+    currentPath = null;
+    updateButtons();
+    toast(`目的地を設定: (${wx.toFixed(2)}, ${wy.toFixed(2)})`, 'info');
+  } else if (mode === 'start') {
+    startWorld = [wx, wy];
+    toast(`出発地を設定: (${wx.toFixed(2)}, ${wy.toFixed(2)})`, 'info');
+  } else if (mode === 'save') {
+    startWorld = null;
+    document.getElementById('saveDialog').classList.add('show');
+    document.getElementById('saveName').value = '';
+    document.getElementById('saveName').focus();
+    window._pendingSave = [wx, wy];
+  }
+  draw();
+});
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+  applyZoom(mx, my, factor);
+}, { passive: false });
+
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+function applyZoom(cx, cy, factor) {
+  const newScale = scale * factor;
+  offsetX = cx - (cx - offsetX) * (newScale / scale);
+  offsetY = cy - (cy - offsetY) * (newScale / scale);
+  scale = newScale;
+  updateScaleBar();
+  draw();
+}
+
+function zoomIn() {
+  applyZoom(canvas.width / 2, canvas.height / 2, 1.3);
+}
+
+function zoomOut() {
+  applyZoom(canvas.width / 2, canvas.height / 2, 1 / 1.3);
+}
+
+function toggleGrid() {
+  showGrid = !showGrid;
+  document.getElementById('btnGrid').style.color = showGrid ? 'var(--accent)' : 'var(--text)';
+  draw();
+}
+
+function toggleHelp() {
+  document.getElementById('helpPanel').classList.toggle('show');
+}
+
+function setMode(m) {
+  mode = m;
+  document.querySelectorAll('.mode-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === m);
+  });
+}
+
+// API calls
+async function planOnly() {
+  if (!goalWorld) return;
+  const body = { goal: goalWorld };
+  if (startWorld) body.start = startWorld;
+  const res = await fetch('/api/plan', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (data.error) { toast(data.error, 'error'); return; }
+  currentPath = data.path;
+  toast(`経路計算完了: ${data.path.length} ウェイポイント`, 'success');
+  draw();
+}
+
+async function startNavigation() {
+  if (!goalWorld) return;
+  const res = await fetch('/api/navigate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ goal: goalWorld }) });
+  const data = await res.json();
+  if (data.error) { toast(data.error, 'error'); return; }
+  toast(`ナビゲーション開始: ${data.waypoints} ウェイポイント`, 'success');
+}
+
+async function stopNavigation() {
+  await fetch('/api/stop', { method: 'POST' });
+  toast('ナビゲーション停止', 'info');
+}
+
+async function pollState() {
+  try {
+    const res = await fetch('/api/state');
+    const s = await res.json();
+
+    robotPose = s.pose;
+    const dotPose = document.getElementById('dotPose');
+    const txtPose = document.getElementById('txtPose');
+    if (s.pose) {
+      dotPose.className = 'status-dot ok';
+      txtPose.textContent = `ロボット位置: (${s.pose.x.toFixed(2)}, ${s.pose.y.toFixed(2)})`;
+    } else {
+      dotPose.className = 'status-dot warn';
+      txtPose.textContent = 'ロボット位置: 取得中...';
+    }
+
+    const dotNav = document.getElementById('dotNav');
+    const txtNav = document.getElementById('txtNav');
+    navigating = s.navigating;
+    if (s.navigating) {
+      dotNav.className = 'status-dot ok';
+      txtNav.textContent = `ナビ中: 残り ${s.remaining} ウェイポイント`;
+    } else {
+      dotNav.className = 'status-dot off';
+      txtNav.textContent = 'ナビゲーション: 待機中';
+    }
+    updateButtons();
+    draw();
+  } catch {}
+}
+
+function updateButtons() {
+  document.getElementById('btnNavigate').disabled = !goalWorld;
+  document.getElementById('btnPlan').disabled = !goalWorld;
+  document.getElementById('btnStop').disabled = !navigating;
+}
+
+// Saved points
+function renderPointList() {
+  const list = document.getElementById('pointList');
+  if (savedPoints.length === 0) {
+    list.innerHTML = '<div style="color:var(--text-dim);font-size:13px;padding:8px;">保存した場所はありません。「地点保存」モードで追加できます。</div>';
+    return;
+  }
+  list.innerHTML = savedPoints.map((pt, i) => `
+    <div class="point-item" onclick="goToPoint(${i})">
+      <div>
+        <div class="name">${pt.name}</div>
+        <div class="coords">(${pt.x.toFixed(2)}, ${pt.y.toFixed(2)})</div>
+      </div>
+      <div class="actions">
+        <button onclick="event.stopPropagation();navigateToPoint(${i})" title="ここにナビ">&#9654;</button>
+        <button onclick="event.stopPropagation();deletePoint(${i})" title="削除">&times;</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function goToPoint(i) {
+  goalWorld = [savedPoints[i].x, savedPoints[i].y];
+  currentPath = null;
+  setMode('goal');
+  updateButtons();
+  draw();
+  toast(`目的地: ${savedPoints[i].name}`, 'info');
+}
+
+async function navigateToPoint(i) {
+  goalWorld = [savedPoints[i].x, savedPoints[i].y];
+  const res = await fetch('/api/navigate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ goal: goalWorld }) });
+  const data = await res.json();
+  if (data.error) { toast(data.error, 'error'); return; }
+  toast(`${savedPoints[i].name} へナビゲーション開始`, 'success');
+}
+
+async function deletePoint(i) {
+  await fetch(`/api/saved_points/${i}`, { method: 'DELETE' });
+  savedPoints.splice(i, 1);
+  renderPointList();
+  draw();
+}
+
+async function confirmSave() {
+  const name = document.getElementById('saveName').value.trim() || `地点 ${savedPoints.length + 1}`;
+  const [wx, wy] = window._pendingSave;
+  const res = await fetch('/api/saved_points', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ name, x: wx, y: wy }) });
+  const data = await res.json();
+  savedPoints = data.points;
+  renderPointList();
+  cancelSave();
+  draw();
+  toast(`保存: ${name}`, 'success');
+}
+
+function cancelSave() {
+  document.getElementById('saveDialog').classList.remove('show');
+}
+
+function toast(msg, type = 'info') {
+  const container = document.getElementById('toasts');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  container.appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, 3000);
+}
+
+init();
+</script>
+</body>
+</html>
