@@ -25,12 +25,30 @@ PYTHON=/usr/bin/python3.12
 LIVOX_PID=""
 
 cleanup() {
-    if [ -n "$LIVOX_PID" ] && kill -0 "$LIVOX_PID" 2>/dev/null; then
-        echo ""
-        echo "Stopping Livox driver (PID $LIVOX_PID)..."
-        kill -INT "$LIVOX_PID" 2>/dev/null
-        wait "$LIVOX_PID" 2>/dev/null || true
+    if [ -z "$LIVOX_PID" ]; then
+        return
     fi
+    if ! kill -0 "$LIVOX_PID" 2>/dev/null; then
+        return
+    fi
+    echo ""
+    echo "Stopping Livox driver (PID $LIVOX_PID)..."
+    # ros2 launch のプロセスグループに SIGINT を送り、子プロセス（rviz2, driver）も終了させる
+    PGID=$(ps -o pgid= -p "$LIVOX_PID" 2>/dev/null | tr -d ' ')
+    if [ -n "$PGID" ]; then
+        kill -INT -"$PGID" 2>/dev/null || true
+    fi
+    kill -INT "$LIVOX_PID" 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+        kill -0 "$LIVOX_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    if kill -0 "$LIVOX_PID" 2>/dev/null; then
+        echo "Force killing Livox driver..."
+        [ -n "$PGID" ] && kill -KILL -"$PGID" 2>/dev/null || true
+        kill -KILL "$LIVOX_PID" 2>/dev/null || true
+    fi
+    wait "$LIVOX_PID" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 

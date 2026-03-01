@@ -166,15 +166,15 @@ def read_pcd(path: str) -> np.ndarray:
 def points_to_occupancy_grid(
     points: np.ndarray,
     output_dir: str,
-    resolution: float = 0.1,
-    z_min: float = 0.1,
-    z_max: float = 1.2,
+    resolution: float = 0.05,
+    z_min: float = 0.05,
+    z_max: float = 1.5,
     occupancy_thresh: int = 1,
 ) -> dict:
     """
     Convert a (N,3) point array to a 2D occupancy grid image.
-    Designed for 3D LiDAR (e.g. Livox MID-360) where horizontal point
-    density is much lower than a 2D scanner.
+    Designed for 3D LiDAR (e.g. Livox MID-360). Uses morphological closing
+    with fixed physical radii so walls stay solid at fine resolution.
 
     Returns dict with map metadata (origin, resolution, image path).
     """
@@ -210,18 +210,27 @@ def points_to_occupancy_grid(
     iy = np.clip(iy, 0, height - 1)
     np.add.at(grid, (iy, ix), 1)
 
-    # Raw obstacle mask
     raw_obstacle = grid >= occupancy_thresh
+    cells_hit = int(raw_obstacle.sum())
 
-    # Morphological closing: connect nearby sparse points into solid walls.
-    # 3D LiDAR points are sparse horizontally, so neighbouring obstacle cells
-    # that are a few pixels apart likely belong to the same wall.
-    close_radius = max(1, int(0.3 / resolution))
+    # 3D LiDAR: points are sparse. Give each point a physical "footprint" so
+    # that walls become visible instead of isolated pixels.
+    footprint_radius_m = 0.12   # each point → ~12cm disk
+    footprint_radius = max(1, int(footprint_radius_m / resolution))
+    footprint_struct = _disk_kernel(footprint_radius)
+    blobbed = binary_dilation(raw_obstacle, structure=footprint_struct, iterations=1)
+    cells_after_footprint = int(blobbed.sum())
+
+    # Connect nearby blobs into walls (closing = dilate then erode with same kernel)
+    close_radius_m = 0.5   # connect gaps up to ~0.5m
+    close_radius = max(1, int(close_radius_m / resolution))
     close_struct = _disk_kernel(close_radius)
-    closed = binary_closing(raw_obstacle, structure=close_struct, iterations=1)
+    closed = binary_closing(blobbed, structure=close_struct, iterations=1)
+    cells_after_closing = int(closed.sum())
 
-    # Safety margin dilation
-    dilate_radius = max(1, int(0.15 / resolution))
+    # Safety margin around obstacles (reduced to let tight paths exist)
+    dilate_radius_m = 0.15
+    dilate_radius = max(1, int(dilate_radius_m / resolution))
     dilate_struct = _disk_kernel(dilate_radius)
     dilated = binary_dilation(closed, structure=dilate_struct, iterations=1)
 
@@ -238,16 +247,46 @@ def points_to_occupancy_grid(
 
     # Nav-grid for path planning (0=free, 1=obstacle)
     nav_grid = np.zeros((height, width), dtype=np.uint8)
-    nav_grid[np.flipud(dilated)] = 1
+    nav_grid_data = np.flipud(dilated)
+    nav_grid[nav_grid_data] = 1
     nav_path = output_dir / "nav_grid.npy"
     np.save(str(nav_path), nav_grid)
+
+    # Compute Cost Grid (Distance Transform) to penalize moving too close to walls
+    from scipy.ndimage import distance_transform_edt
+    # distance to nearest obstacle (1 means obstacle, so we measure distance from 0 in an inverted map)
+    # distance_transform_edt computes distances to 0. So we want obstacle=0, free=1.
+    free_cells_mask = (nav_grid == 0)
+    dist_map_pixels = distance_transform_edt(free_cells_mask)
+    dist_map_m = dist_map_pixels * resolution
+
+    # We want cost=0 in wide open spaces, and high cost near walls.
+    # e.g., anything further than 0.6m from wall has 0 cost penalty.
+    # closer than 0.6m gets exponentially/linearly higher cost up to max near the wall.
+    max_cost_dist_m = 0.6
+    cost_grid = np.zeros((height, width), dtype=np.float32)
+    
+    # Linear penalty fade
+    penalty_mask = (dist_map_m < max_cost_dist_m) & free_cells_mask
+    # if dist = 0 -> cost is max (e.g., 50.0). dist = 0.6 -> cost = 0.
+    cost_grid[penalty_mask] = (max_cost_dist_m - dist_map_m[penalty_mask]) / max_cost_dist_m * 10.0
+
+    cost_path = output_dir / "cost_grid.npy"
+    np.save(str(cost_path), cost_grid)
 
     occupied_cells = int(closed.sum())
     free_cells = width * height - int(dilated.sum())
 
+    # Diagnostics
+    print(f"  Raster: {cells_hit} cells with points → {cells_after_footprint} after footprint → {occupied_cells} after closing")
+    if total_points < 500 or cells_hit < 100:
+        print(f"  *** 点が少なすぎます。地図をまともにするには、録画をもっと長く（1〜2分以上）")
+        print(f"      壁に沿ってゆっくり1周以上走行してください。 ***")
+
     metadata = {
         "image": str(img_path),
         "nav_grid": str(nav_path),
+        "cost_grid": str(cost_path),
         "resolution": resolution,
         "origin_x": float(x_min),
         "origin_y": float(y_min),

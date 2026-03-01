@@ -2,6 +2,7 @@
 
 import math
 import threading
+import time as _time
 import numpy as np
 
 import rclpy
@@ -11,20 +12,81 @@ from geometry_msgs.msg import Twist, PoseStamped
 from nav_msgs.msg import Odometry, Path
 
 
-class Navigator(Node):
-    LOOKAHEAD = 0.5        # pure pursuit lookahead distance (m)
-    GOAL_TOLERANCE = 0.3   # close enough to declare arrival (m)
-    MAX_LINEAR = 0.3       # m/s
-    MAX_ANGULAR = 0.8      # rad/s
+def _twist_to_lr_rad_s(linear_x: float, angular_z: float, wheel_base: float, wheel_radius: float):
+    """Convert Twist (m/s, rad/s) to left/right wheel angular velocity (rad/s)."""
+    if abs(wheel_radius) < 1e-6:
+        return 0.0, 0.0
+    half = wheel_base * 0.5
+    v_l = (linear_x - angular_z * half) / wheel_radius
+    v_r = (linear_x + angular_z * half) / wheel_radius
+    return float(v_l), float(v_r)
 
-    def __init__(self):
+
+class Navigator(Node):
+    LOOKAHEAD = 0.6        # pure pursuit lookahead distance (m) — 長めにしてステアリングを穏やかに
+    GOAL_TOLERANCE = 0.2   # close enough to declare arrival (m)
+    MAX_LINEAR = 0.3       # m/s
+    MAX_ANGULAR = 0.5      # rad/s — 最大旋回速度
+    SPEED_SCALE = 0.25     # 全体の速度スケール（1.0=100%, 0.25=約1/4）
+    SWAP_LR = True         # True = 実機の左右が逆なら BLE の L,R を入れ替える
+    RIGHT_WHEEL_REVERSED = True  # True = R にマイナスをかけて送る（逆取り付け対応）
+    REVERSE_LEFT_RIGHT = True  # 左右逆なら True にすると角速度を反転
+    POSE_YAW_OFFSET = 0              # 制御用: LiDARの向き＝ロボットの前方なのでオフセット不要
+    DISPLAY_YAW_OFFSET = math.pi  # 表示: 地図の左右を合わせる（逆なら 0 に）
+    DISPLAY_YAW_NEGATE = False
+    FORWARD_SIGN = 1          # 直進だけ -1（向き合わせは合ってたので角速度にはかけない）
+    WHEEL_BASE = 0.6       # m (左右車輪間距離: 実測 600mm)
+    WHEEL_RADIUS = 0.05    # m (車輪半径: 直径 100mm)
+    LIDAR_FORWARD_OFFSET = 0.3  # m (LiDAR は車軸中心の 300mm 前方に設置)
+
+    # 減速制御パラメータ
+    DECEL_DISTANCE = 0.8   # この距離から減速を開始 (m)
+    MIN_LINEAR = 0.03      # 最低直進速度 (m/s) — これ以下にはしない
+    ANGLE_GAIN_LARGE = 0.5 # 角度偏差が大きい時の P ゲイン
+    ANGLE_GAIN_SMALL = 1.0 # 角度偏差が小さい時の P ゲイン（前進中の修正力を強く）
+    ANGLE_DEAD_ZONE = 0.05 # この角度偏差以下では旋回しない (rad, ≈3°)
+    ANGLE_D_GAIN = 0.15    # 角度変化率の減衰ゲイン（D項: 軽い減衰のみ）
+    TURN_IN_PLACE_THRESH = 0.5  # この角度偏差以上ではほぼその場旋回 (rad)
+
+    # リプラン（再計画）パラメータ
+    REPLAN_DEVIATION = 0.15  # パスからこの距離以上離れたらリプラン (m) — 早めに修正
+    REPLAN_INTERVAL = 0.5    # リプランの最低間隔 (秒) — 素早く再計画
+
+    def __init__(self, enable_ble: bool = True, wheel_base: float = None, wheel_radius: float = None):
         super().__init__("glim_navigator")
 
         self._lock = threading.Lock()
         self._pose = None          # (x, y, yaw)
+        self._raw_pose = None      # GLIM 生値 (x, y, yaw) — オフセット適用前
+        self._last_glim_ns = 0    # 最後に /glim_ros/pose を受信した時刻（ns）。0=未受信
         self._path = []            # list of (x, y) waypoints
         self._path_index = 0
         self._navigating = False
+        self._goal = None          # (x, y) — 現在のナビゲーション目的地
+        self._last_pose_warn_time = 0
+        self._last_replan_time = 0.0  # 最後にリプランした時刻
+        self._planner = None          # PathPlanner (web_server から注入)
+        self._prev_angle_err = None   # 前回の角度偏差（D項用）— None=初回
+
+        # 初期位置オフセット: GLIM の (0,0,0) をマップ上のどの位置に対応させるか
+        # デフォルトは (0,0,0) = 記録開始位置と同じ場所からナビ開始と仮定
+        self._offset_x = 0.0
+        self._offset_y = 0.0
+        self._offset_yaw = 0.0
+        self._offset_set = False   # ユーザーが手動設定したか
+
+        self._wheel_base = wheel_base if wheel_base is not None else self.WHEEL_BASE
+        self._wheel_radius = wheel_radius if wheel_radius is not None else self.WHEEL_RADIUS
+
+        self._ble_sender = None
+        if enable_ble:
+            try:
+                from .ble_velocity_sender import BLEVelocitySender
+                self._ble_sender = BLEVelocitySender()
+                self._ble_sender.start()
+            except Exception as e:
+                self.get_logger().warning("BLE velocity sender disabled: %s", e)
+                print("[BLE] Disabled:", e)
 
         qos = QoSProfile(depth=10)
         qos_best = QoSProfile(
@@ -42,19 +104,92 @@ class Navigator(Node):
         self._timer = self.create_timer(0.05, self._control_loop)
         self.get_logger().info("Navigator ready — waiting for pose updates")
 
+    def destroy_node(self):
+        if self._ble_sender:
+            self._ble_sender.send_velocity(0.0, 0.0)
+            self._ble_sender.stop()
+        super().destroy_node()
+
+    # ---- Initial pose ----
+
+    def set_initial_pose(self, x: float, y: float, yaw: float):
+        """ユーザーがマップ上でクリックした位置をロボットの現在位置として設定。
+
+        GLIM の現在値を基準にオフセットを計算する。
+        GLIM がまだ受信されていなければ (0,0,0) を基準とする。
+        """
+        with self._lock:
+            raw = self._raw_pose or (0.0, 0.0, 0.0)
+            rx, ry, ryaw = raw
+            # オフセット角
+            self._offset_yaw = self._normalize_angle(yaw - ryaw)
+            # _apply_offset(rx,ry,ryaw) == (x,y,yaw) を満たすオフセットを逆算
+            cos_o = math.cos(self._offset_yaw)
+            sin_o = math.sin(self._offset_yaw)
+            self._offset_x = x - (rx * cos_o - ry * sin_o)
+            self._offset_y = y - (rx * sin_o + ry * cos_o)
+            self._offset_set = True
+            # 即座にポーズを更新
+            self._pose = (x, y, self._normalize_angle(yaw))
+        self.get_logger().info(
+            f"Initial pose set: ({x:.2f}, {y:.2f}, yaw={math.degrees(yaw):.1f}°) "
+            f"offset=({self._offset_x:.2f}, {self._offset_y:.2f}, {math.degrees(self._offset_yaw):.1f}°)"
+        )
+
+    def get_initial_pose(self) -> dict:
+        with self._lock:
+            return {
+                "offset_x": self._offset_x,
+                "offset_y": self._offset_y,
+                "offset_yaw": self._offset_yaw,
+                "manually_set": self._offset_set,
+            }
+
+    def _apply_offset(self, x: float, y: float, yaw: float) -> tuple:
+        """GLIM 生座標にオフセットを適用してマップ座標に変換。
+        さらに LiDAR→車軸中心のオフセットも補正する。
+        """
+        # 回転を適用: GLIM の動きをオフセット角だけ回転
+        cos_o = math.cos(self._offset_yaw)
+        sin_o = math.sin(self._offset_yaw)
+        rx = x * cos_o - y * sin_o + self._offset_x
+        ry = x * sin_o + y * cos_o + self._offset_y
+        ryaw = self._normalize_angle(yaw + self._offset_yaw)
+
+        # LiDAR→車軸中心: LiDAR は車軸中心の前方 LIDAR_FORWARD_OFFSET にあるので、
+        # ロボットの向き方向に LIDAR_FORWARD_OFFSET だけ「戻す」
+        if self.LIDAR_FORWARD_OFFSET != 0.0:
+            rx -= self.LIDAR_FORWARD_OFFSET * math.cos(ryaw)
+            ry -= self.LIDAR_FORWARD_OFFSET * math.sin(ryaw)
+
+        return (rx, ry, ryaw)
+
     # ---- Pose callbacks ----
+    # ナビ時は保存マップと一致させるため GLIM のみ使用。GLIM 未受信時は odom も使わない
+    # （初期姿勢が毎回同じになるのを防ぐ）。GLIM が止まったときだけ odom にフォールバック。
 
     def _odom_cb(self, msg: Odometry):
+        with self._lock:
+            now_ns = self.get_clock().now().nanoseconds
+            if self._last_glim_ns == 0:
+                # 一度も GLIM を受信していない間は odom で上書きしない
+                return
+            if (now_ns - self._last_glim_ns) < 1_500_000_000:
+                # 1.5秒以内に GLIM を受信していれば odom は使わない
+                return
         p = msg.pose.pose
         yaw = self._quat_to_yaw(p.orientation)
         with self._lock:
-            self._pose = (p.position.x, p.position.y, yaw)
+            self._raw_pose = (p.position.x, p.position.y, yaw)
+            self._pose = self._apply_offset(p.position.x, p.position.y, yaw)
 
     def _pose_cb(self, msg: PoseStamped):
         p = msg.pose
         yaw = self._quat_to_yaw(p.orientation)
         with self._lock:
-            self._pose = (p.position.x, p.position.y, yaw)
+            self._last_glim_ns = self.get_clock().now().nanoseconds
+            self._raw_pose = (p.position.x, p.position.y, yaw)
+            self._pose = self._apply_offset(p.position.x, p.position.y, yaw)
 
     @staticmethod
     def _quat_to_yaw(q) -> float:
@@ -64,11 +199,20 @@ class Navigator(Node):
 
     # ---- Navigation API (called from web server thread) ----
 
-    def set_path(self, waypoints: list[tuple[float, float]]):
+    def set_planner(self, planner):
+        """PathPlanner を注入。リプラン時に使用する。"""
+        self._planner = planner
+
+    def set_path(self, waypoints: list[tuple[float, float]], goal: tuple[float, float] = None):
         with self._lock:
             self._path = list(waypoints)
             self._path_index = 0
             self._navigating = True
+            self._prev_angle_err = None  # D項をリセット
+            if goal is not None:
+                self._goal = goal
+            elif waypoints:
+                self._goal = waypoints[-1]
         self._publish_path_viz(waypoints)
         self.get_logger().info(f"Navigation started: {len(waypoints)} waypoints")
 
@@ -76,46 +220,100 @@ class Navigator(Node):
         with self._lock:
             self._navigating = False
             self._path = []
-        self.cmd_pub.publish(Twist())
-        self.get_logger().info("Navigation stopped")
+        try:
+            self.cmd_pub.publish(Twist())
+        except Exception:
+            pass
+        if self._ble_sender:
+            # キューに溜まった古い指令を破棄してから停止コマンドを送信
+            self._ble_sender.flush_queue()
+            self._ble_sender.send_velocity(0.0, 0.0)
+        try:
+            self.get_logger().info("Navigation stopped")
+        except Exception:
+            pass
 
     def get_state(self) -> dict:
         with self._lock:
-            return {
-                "pose": self._pose,
+            pose = self._pose
+            if pose is not None:
+                x, y, yaw = pose
+                if self.DISPLAY_YAW_NEGATE:
+                    yaw = -yaw
+                pose = (x, y, self._normalize_angle(yaw + self.DISPLAY_YAW_OFFSET))
+            out = {
+                "pose": pose,
                 "navigating": self._navigating,
                 "path_index": self._path_index,
                 "path_length": len(self._path),
                 "remaining": len(self._path) - self._path_index if self._path else 0,
             }
+        if self._ble_sender is not None:
+            out["ble"] = self._ble_sender.get_status()
+        else:
+            out["ble"] = {"connected": False, "device": "AutoAttacker", "enabled": False}
+        return out
 
-    # ---- Pure pursuit control ----
+    # ---- Pure pursuit control (with progressive deceleration) ----
 
     def _control_loop(self):
         with self._lock:
-            if not self._navigating or self._pose is None or not self._path:
+            if not self._navigating or not self._path:
                 return
+            if self._pose is None:
+                # 姿勢が取れるまで BLE/ cmd_vel は送らない（定期的にログ）
+                now_ns = self.get_clock().now().nanoseconds
+                if self._last_pose_warn_time == 0:
+                    self._last_pose_warn_time = now_ns
+                if (now_ns - self._last_pose_warn_time) > 2_000_000_000:  # 2秒ごと
+                    self.get_logger().warning(
+                        "Waiting for robot pose (odom/glim_ros) — BLE and cmd_vel not sent until pose is available"
+                    )
+                    self._last_pose_warn_time = now_ns
+                return
+            self._last_pose_warn_time = 0
             pose = self._pose
-            path = self._path
-            idx = self._path_index
+            path = list(self._path)  # snapshot
+            goal_xy = self._goal
 
         x, y, yaw = pose
-        goal_x, goal_y = path[-1]
+        goal_x, goal_y = goal_xy if goal_xy else path[-1]
         dist_to_goal = math.hypot(goal_x - x, goal_y - y)
 
         if dist_to_goal < self.GOAL_TOLERANCE:
             self.cmd_pub.publish(Twist())
+            if self._ble_sender:
+                self._ble_sender.send_velocity(0.0, 0.0)
             with self._lock:
                 self._navigating = False
             self.get_logger().info("Goal reached!")
             return
 
-        # Find lookahead point
-        target = None
-        for i in range(idx, len(path)):
+        # ---- 最近傍ベースのルックアヘッド探索 ----
+        # まずパス全体から現在位置に最も近いウェイポイントを探す
+        min_dist_to_path = float('inf')
+        nearest_idx = 0
+        for i in range(len(path)):
             px, py = path[i]
             d = math.hypot(px - x, py - y)
-            if d >= self.LOOKAHEAD:
+            if d < min_dist_to_path:
+                min_dist_to_path = d
+                nearest_idx = i
+
+        # パスからの逸脱が大きい場合はリプランをトリガー
+        if min_dist_to_path > self.REPLAN_DEVIATION:
+            self._try_replan(x, y, goal_x, goal_y)
+
+        # ゴール付近ではルックアヘッドを縮小して精度向上
+        effective_lookahead = min(self.LOOKAHEAD, dist_to_goal * 0.6)
+        effective_lookahead = max(effective_lookahead, 0.1)  # 最小 0.1m
+
+        # 最近傍 index より先でルックアヘッド距離以上のポイントを探す
+        target = None
+        for i in range(nearest_idx, len(path)):
+            px, py = path[i]
+            d = math.hypot(px - x, py - y)
+            if d >= effective_lookahead:
                 target = (px, py)
                 with self._lock:
                     self._path_index = i
@@ -123,20 +321,131 @@ class Navigator(Node):
         if target is None:
             target = path[-1]
 
+        # ---- 角度偏差の計算 ----
         dx = target[0] - x
         dy = target[1] - y
         target_angle = math.atan2(dy, dx)
-        angle_err = self._normalize_angle(target_angle - yaw)
+        yaw_adjusted = yaw + self.POSE_YAW_OFFSET
+        angle_err = self._normalize_angle(target_angle - yaw_adjusted)
 
-        cmd = Twist()
-        if abs(angle_err) > 0.5:
-            cmd.angular.z = np.clip(angle_err * 1.5, -self.MAX_ANGULAR, self.MAX_ANGULAR)
-            cmd.linear.x = 0.05
+        # D項: 角度偏差の変化率（オーバーシュート抑制用）
+        if self._prev_angle_err is None:
+            # 初回は D 項をスキップ（巨大な偽の変化率を防ぐ）
+            angle_err_dot = 0.0
         else:
-            cmd.linear.x = min(self.MAX_LINEAR, dist_to_goal)
-            cmd.angular.z = np.clip(angle_err * 2.0, -self.MAX_ANGULAR, self.MAX_ANGULAR)
+            angle_err_dot = self._normalize_angle(angle_err - self._prev_angle_err)
+        self._prev_angle_err = angle_err
+
+        # ---- 速度指令の計算（距離・角度に応じた適応制御） ----
+        cmd = Twist()
+
+        # (1) 距離ベースの減速係数: ゴールに近づくにつれて 1.0 → MIN_LINEAR/MAX_LINEAR
+        if dist_to_goal < self.DECEL_DISTANCE:
+            # 距離比率を最低速度比率にクランプ
+            dist_ratio = max(dist_to_goal / self.DECEL_DISTANCE, self.MIN_LINEAR / self.MAX_LINEAR)
+        else:
+            dist_ratio = 1.0
+
+        # (ゴール近接時の角速度制限: 近づくほど旋回を緩めてオーバーシュート防止)
+        # ただし最低でも MAX_ANGULAR の 60% は旋回を許可
+        angular_limit = self.MAX_ANGULAR
+        if dist_to_goal < self.DECEL_DISTANCE:
+            angular_limit = max(
+                self.MAX_ANGULAR * (dist_to_goal / self.DECEL_DISTANCE),
+                self.MAX_ANGULAR * 0.6,  # 最低60%は旋回許可（30%だと弱すぎる）
+            )
+
+        # デッドゾーン: 角度偏差が十分小さい場合は旋回しない
+        if abs(angle_err) < self.ANGLE_DEAD_ZONE:
+            angle_err_for_cmd = 0.0
+        else:
+            angle_err_for_cmd = angle_err
+
+        if abs(angle_err) > self.TURN_IN_PLACE_THRESH:
+            # ---- ほぼその場旋回: 角度偏差が大きい ----
+            # その場旋回では angular_limit を制限しない（大きく回す必要がある）
+            angular_cmd = angle_err_for_cmd * self.ANGLE_GAIN_LARGE - angle_err_dot * self.ANGLE_D_GAIN
+            cmd.angular.z = np.clip(angular_cmd, -self.MAX_ANGULAR, self.MAX_ANGULAR)
+            # その場旋回では直進しない（壁への激突防止）
+            cmd.linear.x = 0.0
+        else:
+            # ---- 前進しつつ旋回 ----
+            # (2) 角度ベースの減速: 角度偏差が大きいほど直進速度を下げる
+            #     cos(angle_err) は偏差 0 で 1.0、±90° で 0.0
+            angle_factor = max(0.2, math.cos(angle_err))
+
+            cmd.linear.x = self.MAX_LINEAR * dist_ratio * angle_factor
+
+            # 直進速度の下限
+            cmd.linear.x = max(cmd.linear.x, self.MIN_LINEAR)
+
+            # PD制御
+            angular_cmd = angle_err_for_cmd * self.ANGLE_GAIN_SMALL - angle_err_dot * self.ANGLE_D_GAIN
+            cmd.angular.z = np.clip(angular_cmd, -angular_limit, angular_limit)
+
+        # SPEED_SCALE は直進速度にのみ適用（旋回速度は既に MAX_ANGULAR で制限済み）
+        scale = self.SPEED_SCALE
+        cmd.linear.x *= scale
+        # 旋回速度にはスケールをかけない — かけると旋回が弱すぎてフィードバックが効かない
 
         self.cmd_pub.publish(cmd)
+        if self._ble_sender:
+            # ROS twist => 理想的な左右車輪の前進角速度(rad/s)
+            omega_l, omega_r = _twist_to_lr_rad_s(
+                cmd.linear.x, cmd.angular.z,
+                self._wheel_base, self._wheel_radius,
+            )
+            
+            # BLE送信仕様への完全マッピング:
+            # ユーザーの検証情報より:
+            # 1. BLEは (R, L) の順で速度を送る仕様
+            # 2. マイコン側で取り付け補正を行っているため (1, 1) で真っすぐ進む
+            # 3. (1, 2) つまり R=1, L=2 で右旋回する（左のほうが速いため）
+            # よって、そのまま (omega_r, omega_l) を送れば完璧に動作する
+            omega_l_out = omega_l
+            omega_r_out = omega_r
+
+            # BLEへは (R, L) の順序で送るため、引数順を (R, L) にする
+            self._ble_sender.send_velocity(omega_r_out, omega_l_out)
+
+            # デバッグログ（1秒ごと）
+            now_ns = self.get_clock().now().nanoseconds
+            if not hasattr(self, '_last_debug_ns') or (now_ns - self._last_debug_ns) > 1_000_000_000:
+                self._last_debug_ns = now_ns
+                self.get_logger().info(
+                    f"NAV target=({target[0]:.2f},{target[1]:.2f}) "
+                    f"pose=({x:.2f},{y:.2f},yaw={math.degrees(yaw):.0f}°) "
+                    f"err={math.degrees(angle_err):.0f}° "
+                    f"cmd=(lin={cmd.linear.x:.3f},ang={cmd.angular.z:.3f}) "
+                    f"BLE=({omega_l_out:.2f},{omega_r_out:.2f})"
+                )
+
+    # ---- Replan (auto re-route when off-path) ----
+
+    def _try_replan(self, x: float, y: float, gx: float, gy: float):
+        """パスから大きく外れた時に自動リプランを試みる。"""
+        now = _time.monotonic()
+        if now - self._last_replan_time < self.REPLAN_INTERVAL:
+            return  # 頻度制限
+        if self._planner is None:
+            return  # プランナー未設定
+        self._last_replan_time = now
+
+        try:
+            new_path = self._planner.plan((x, y), (gx, gy))
+        except Exception as e:
+            self.get_logger().warning(f"Replan failed: {e}")
+            return
+
+        if new_path is None:
+            self.get_logger().warning("Replan returned no path")
+            return
+
+        with self._lock:
+            self._path = list(new_path)
+            self._path_index = 0
+        self._publish_path_viz(new_path)
+        self.get_logger().info(f"Replanned: {len(new_path)} waypoints")
 
     @staticmethod
     def _normalize_angle(a: float) -> float:

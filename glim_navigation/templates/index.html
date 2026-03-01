@@ -229,6 +229,10 @@
       <span class="status-dot" id="dotNav"></span>
       <span id="txtNav">ナビゲーション: 待機中</span>
     </div>
+    <div class="status-row">
+      <span class="status-dot" id="dotBle"></span>
+      <span id="txtBle">BLE: 取得中...</span>
+    </div>
   </div>
 
   <div class="panel">
@@ -237,6 +241,7 @@
       <div class="mode-btn active" data-mode="goal" onclick="setMode('goal')">目的地</div>
       <div class="mode-btn" data-mode="start" onclick="setMode('start')">出発地</div>
       <div class="mode-btn" data-mode="save" onclick="setMode('save')">地点保存</div>
+      <div class="mode-btn" data-mode="initpose" onclick="setMode('initpose')">初期位置</div>
     </div>
     <div class="btn-group">
       <button class="btn btn-primary" id="btnNavigate" onclick="startNavigation()" disabled>ナビ開始</button>
@@ -286,6 +291,7 @@
   <div class="help-panel" id="helpPanel">
     <div style="font-weight:600;margin-bottom:8px;">操作方法</div>
     <kbd>クリック</kbd> 目的地/出発地/保存地点を設定<br>
+    <kbd>初期位置モード</kbd> クリック→ドラッグで位置と向きを設定<br>
     <kbd>スクロール</kbd> ズームイン・アウト<br>
     <kbd>Shift+ドラッグ</kbd> または <kbd>中ボタンドラッグ</kbd> 地図をパン<br>
     <kbd>右クリック</kbd> メニュー無効<br>
@@ -320,6 +326,11 @@ let robotPose = null;
 let savedPoints = [];
 let navigating = false;
 let showGrid = true;
+
+// Initial pose drag state
+let initPoseDragging = false;
+let initPoseStart = null; // [canvasX, canvasY]
+let initPoseEnd = null;   // [canvasX, canvasY]
 
 let scale = 1;
 let offsetX = 0, offsetY = 0;
@@ -489,7 +500,7 @@ function draw() {
     // Direction arrow
     ctx.save();
     ctx.translate(rx, ry);
-    ctx.rotate(-robotPose.yaw + Math.PI / 2);
+    ctx.rotate(-robotPose.yaw + Math.PI / 2 + Math.PI);
     ctx.beginPath();
     ctx.moveTo(0, -12);
     ctx.lineTo(-8, 8);
@@ -654,6 +665,16 @@ function updateScaleBar() {
 
 // Mouse events
 canvas.addEventListener('mousedown', (e) => {
+  // Initial pose mode: left click starts drag for direction
+  if (mode === 'initpose' && e.button === 0 && !e.shiftKey) {
+    const rect = canvas.getBoundingClientRect();
+    initPoseDragging = true;
+    initPoseStart = [e.clientX - rect.left, e.clientY - rect.top];
+    initPoseEnd = initPoseStart;
+    canvas.style.cursor = 'crosshair';
+    e.preventDefault();
+    return;
+  }
   if (e.button === 1 || e.button === 2 || (e.button === 0 && e.shiftKey)) {
     dragging = true;
     dragStartX = e.clientX;
@@ -666,6 +687,14 @@ canvas.addEventListener('mousedown', (e) => {
 });
 
 canvas.addEventListener('mousemove', (e) => {
+  if (initPoseDragging) {
+    const rect = canvas.getBoundingClientRect();
+    initPoseEnd = [e.clientX - rect.left, e.clientY - rect.top];
+    draw();
+    // Draw direction arrow preview
+    drawInitPosePreview();
+    return;
+  }
   if (dragging) {
     offsetX = lastOffsetX + (e.clientX - dragStartX);
     offsetY = lastOffsetY + (e.clientY - dragStartY);
@@ -677,7 +706,27 @@ canvas.addEventListener('mousemove', (e) => {
   document.getElementById('coordDisplay').textContent = `x: ${wx.toFixed(2)} m  y: ${wy.toFixed(2)} m`;
 });
 
-canvas.addEventListener('mouseup', () => {
+canvas.addEventListener('mouseup', (e) => {
+  if (initPoseDragging) {
+    initPoseDragging = false;
+    const rect = canvas.getBoundingClientRect();
+    const endX = e.clientX - rect.left;
+    const endY = e.clientY - rect.top;
+    const [wx, wy] = canvasToWorld(initPoseStart[0], initPoseStart[1]);
+    const dx = endX - initPoseStart[0];
+    const dy = endY - initPoseStart[1];
+    // Calculate yaw: canvas y is flipped relative to world y
+    let yaw = 0;
+    if (Math.hypot(dx, dy) > 10) {
+      yaw = Math.atan2(-dy, dx); // negate dy because canvas y is inverted vs world y
+    }
+    setInitialPose(wx, wy, yaw);
+    initPoseStart = null;
+    initPoseEnd = null;
+    canvas.style.cursor = 'crosshair';
+    draw();
+    return;
+  }
   if (dragging) {
     dragging = false;
     canvas.style.cursor = 'crosshair';
@@ -686,6 +735,7 @@ canvas.addEventListener('mouseup', () => {
 
 canvas.addEventListener('click', (e) => {
   if (!meta) return;
+  if (mode === 'initpose') return; // handled by mousedown/mouseup
   const rect = canvas.getBoundingClientRect();
   const [wx, wy] = canvasToWorld(e.clientX - rect.left, e.clientY - rect.top);
 
@@ -706,6 +756,74 @@ canvas.addEventListener('click', (e) => {
   }
   draw();
 });
+
+function drawInitPosePreview() {
+  if (!initPoseStart || !initPoseEnd) return;
+  const sx = initPoseStart[0];
+  const sy = initPoseStart[1];
+  const ex = initPoseEnd[0];
+  const ey = initPoseEnd[1];
+
+  // Position circle
+  ctx.beginPath();
+  ctx.arc(sx, sy, 14, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(79,143,247,0.25)';
+  ctx.fill();
+  ctx.strokeStyle = '#4f8ff7';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Direction arrow (if dragging far enough)
+  const dx = ex - sx;
+  const dy = ey - sy;
+  const dist = Math.hypot(dx, dy);
+  if (dist > 10) {
+    const angle = Math.atan2(dy, dx);
+    const arrowLen = Math.min(dist, 40);
+    const ax = sx + Math.cos(angle) * arrowLen;
+    const ay = sy + Math.sin(angle) * arrowLen;
+
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.lineTo(ax, ay);
+    ctx.strokeStyle = '#4f8ff7';
+    ctx.lineWidth = 3;
+    ctx.stroke();
+
+    // Arrowhead
+    const headLen = 10;
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(ax - headLen * Math.cos(angle - 0.4), ay - headLen * Math.sin(angle - 0.4));
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(ax - headLen * Math.cos(angle + 0.4), ay - headLen * Math.sin(angle + 0.4));
+    ctx.stroke();
+  }
+
+  // Label
+  ctx.font = 'bold 11px sans-serif';
+  ctx.fillStyle = '#4f8ff7';
+  ctx.textAlign = 'left';
+  ctx.fillText('初期位置を設定中...', sx + 20, sy - 10);
+}
+
+async function setInitialPose(x, y, yaw) {
+  try {
+    const res = await fetch('/api/set_initial_pose', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ x, y, yaw })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      toast(`初期位置を設定: (${x.toFixed(2)}, ${y.toFixed(2)}) 向き: ${(yaw * 180 / Math.PI).toFixed(0)}°`, 'success');
+    } else {
+      toast('初期位置の設定に失敗しました', 'error');
+    }
+  } catch (e) {
+    toast('初期位置の設定に失敗しました: ' + e, 'error');
+  }
+}
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
@@ -804,6 +922,25 @@ async function pollState() {
       dotNav.className = 'status-dot off';
       txtNav.textContent = 'ナビゲーション: 待機中';
     }
+
+    const dotBle = document.getElementById('dotBle');
+    const txtBle = document.getElementById('txtBle');
+    if (s.ble) {
+      if (s.ble.connected) {
+        dotBle.className = 'status-dot ok';
+        txtBle.textContent = `BLE: ${s.ble.device} 接続済み`;
+      } else if (s.ble.enabled) {
+        dotBle.className = 'status-dot warn';
+        txtBle.textContent = `BLE: ${s.ble.device} 未接続`;
+      } else {
+        dotBle.className = 'status-dot off';
+        txtBle.textContent = 'BLE: 無効';
+      }
+    } else {
+      dotBle.className = 'status-dot off';
+      txtBle.textContent = 'BLE: —';
+    }
+
     updateButtons();
     draw();
   } catch {}

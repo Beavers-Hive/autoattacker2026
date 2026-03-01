@@ -17,7 +17,7 @@ DEFAULT_PCD_GLOB = "*.pcd"
 
 
 def cmd_record(args):
-    """Phase 1: Run GLIM to record a map."""
+    """Phase 1: Run GLIM to record a map (with optional joystick control)."""
     print("=" * 60)
     print("  GLIM Map Recording")
     print("=" * 60)
@@ -26,9 +26,10 @@ def cmd_record(args):
     print()
     print("  手順:")
     print("    1) 最初の5秒間はロボットを動かさないでください（IMU初期化）")
-    print("    2) ゆっくりロボットを動かして地図を構築")
+    print("    2) ジョイスティックでロボットを動かして地図を構築")
     print("    3) 録画が終わったら Ctrl+C を押して保存・終了")
     print()
+    print("  🎮 ジョイスティック: 左スティックで操縦")
     print("  ★ Ctrl+C で録画完了 → 地図変換 → ナビゲーション起動")
     print("=" * 60)
 
@@ -42,9 +43,38 @@ def cmd_record(args):
         "-p", f"config_path:={args.config}",
     ]
 
-    print(f"\nStarting: {' '.join(glim_cmd)}\n")
+    # ---- Joy node を起動 ----
+    joy_proc = None
+    try:
+        joy_cmd = ["ros2", "run", "joy", "joy_node"]
+        print(f"\nStarting joy node: {' '.join(joy_cmd)}")
+        joy_proc = subprocess.Popen(joy_cmd, env=env)
+        time.sleep(0.5)
+        if joy_proc.poll() is not None:
+            print("  WARNING: joy_node failed to start")
+            joy_proc = None
+        else:
+            print(f"  Joy node started (PID {joy_proc.pid})")
+    except Exception as e:
+        print(f"  WARNING: Could not start joy_node: {e}")
+
+    # ---- JoyTeleop ROS2 node を起動 (BLE 経由で差動二輪を操縦) ----
+    import rclpy
+    joy_teleop_node = None
+    ros_thread = None
+    try:
+        rclpy.init()
+        from .joy_teleop import JoyTeleop
+        joy_teleop_node = JoyTeleop()
+        ros_thread = threading.Thread(target=_spin_ros, args=(joy_teleop_node,), daemon=True)
+        ros_thread.start()
+        print("  JoyTeleop node started (BLE differential drive)")
+    except Exception as e:
+        print(f"  WARNING: JoyTeleop failed to start: {e}")
+
+    print(f"\nStarting GLIM: {' '.join(glim_cmd)}\n")
     print("  ** Keep the robot STATIONARY for the first 5 seconds **")
-    print("  ** Then move slowly to build the map **\n")
+    print("  ** Then use the joystick to move and build the map **\n")
     proc = subprocess.Popen(glim_cmd, env=env)
 
     try:
@@ -58,6 +88,25 @@ def cmd_record(args):
             proc.kill()
             proc.wait()
         ret = 0
+    finally:
+        # JoyTeleop の後片付け
+        if joy_teleop_node is not None:
+            try:
+                joy_teleop_node.destroy_node()
+            except Exception:
+                pass
+        try:
+            rclpy.shutdown()
+        except Exception:
+            pass
+        # Joy node の後片付け
+        if joy_proc is not None and joy_proc.poll() is None:
+            joy_proc.send_signal(signal.SIGINT)
+            try:
+                joy_proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                joy_proc.kill()
+                joy_proc.wait()
 
     if ret != 0 and ret is not None:
         print(f"\nWARNING: GLIM exited with code {ret}")
@@ -288,20 +337,20 @@ def main():
     p_rec = sub.add_parser("record", help="Record a map using GLIM SLAM")
     p_rec.add_argument("--config", default=str(DEFAULT_CONFIG))
     p_rec.add_argument("--map-dir", default=str(DEFAULT_MAP_DIR))
-    p_rec.add_argument("--resolution", type=float, default=0.1,
-                        help="Grid resolution in m/pixel (default: 0.1)")
-    p_rec.add_argument("--z-min", type=float, default=0.1,
-                        help="Height filter lower bound in meters (default: 0.1)")
-    p_rec.add_argument("--z-max", type=float, default=1.2,
-                        help="Height filter upper bound in meters (default: 1.2)")
+    p_rec.add_argument("--resolution", type=float, default=0.05,
+                        help="Grid resolution in m/pixel (default: 0.05)")
+    p_rec.add_argument("--z-min", type=float, default=0.05,
+                        help="Height filter lower bound in meters (default: 0.05)")
+    p_rec.add_argument("--z-max", type=float, default=1.5,
+                        help="Height filter upper bound in meters (default: 1.5)")
 
     # Convert
     p_conv = sub.add_parser("convert", help="Convert a PCD file or GLIM dump dir to 2D occupancy grid")
     p_conv.add_argument("--pcd", required=True, help="Path to PCD file or GLIM dump directory")
     p_conv.add_argument("--output", default=str(DEFAULT_MAP_DIR))
-    p_conv.add_argument("--resolution", type=float, default=0.1)
-    p_conv.add_argument("--z-min", type=float, default=0.1)
-    p_conv.add_argument("--z-max", type=float, default=1.2)
+    p_conv.add_argument("--resolution", type=float, default=0.05)
+    p_conv.add_argument("--z-min", type=float, default=0.05)
+    p_conv.add_argument("--z-max", type=float, default=1.5)
 
     # Navigate
     p_nav = sub.add_parser("navigate", help="Start navigation with web UI")
@@ -313,9 +362,9 @@ def main():
     p_auto = sub.add_parser("auto", help="Full pipeline: record (if needed) then navigate")
     p_auto.add_argument("--config", default=str(DEFAULT_CONFIG))
     p_auto.add_argument("--map-dir", default=str(DEFAULT_MAP_DIR))
-    p_auto.add_argument("--resolution", type=float, default=0.1)
-    p_auto.add_argument("--z-min", type=float, default=0.1)
-    p_auto.add_argument("--z-max", type=float, default=1.2)
+    p_auto.add_argument("--resolution", type=float, default=0.05)
+    p_auto.add_argument("--z-min", type=float, default=0.05)
+    p_auto.add_argument("--z-max", type=float, default=1.5)
     p_auto.add_argument("--port", type=int, default=5000)
     p_auto.add_argument("--force-record", action="store_true",
                         help="Force re-recording even if a map already exists")

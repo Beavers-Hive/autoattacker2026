@@ -6,11 +6,13 @@ from typing import Optional
 
 
 class PathPlanner:
-    def __init__(self, nav_grid: np.ndarray, resolution: float, origin_x: float, origin_y: float):
+    def __init__(self, nav_grid: np.ndarray, cost_grid: np.ndarray, resolution: float, origin_x: float, origin_y: float):
         """
         nav_grid: 2D array where 0=free, 1=obstacle. Y-axis is flipped (row 0 = +y_max).
+        cost_grid: 2D array where higher values penalize closeness to walls.
         """
         self.grid = nav_grid
+        self.cost_grid = cost_grid
         self.resolution = resolution
         self.origin_x = origin_x
         self.origin_y = origin_y
@@ -81,7 +83,9 @@ class PathPlanner:
                 if (nx, ny) in closed:
                     continue
 
-                new_g = g_score[(cx, cy)] + cost
+                penalty = float(self.cost_grid[ny, nx]) if self.cost_grid is not None else 0.0
+                new_g = g_score[(cx, cy)] + cost + penalty
+                
                 if new_g < g_score.get((nx, ny), float("inf")):
                     g_score[(nx, ny)] = new_g
                     h = ((nx - gx) ** 2 + (ny - gy) ** 2) ** 0.5

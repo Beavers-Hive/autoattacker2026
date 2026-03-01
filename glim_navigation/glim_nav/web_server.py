@@ -1,6 +1,7 @@
 """Flask web server providing map UI and navigation API."""
 
 import json
+import logging
 import threading
 from pathlib import Path
 
@@ -9,6 +10,8 @@ from flask import Flask, render_template, jsonify, request, send_file
 
 from .path_planner import PathPlanner
 
+# Flask のアクセスログ（GET /api/state ...）を抑制
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 def create_app(navigator, map_dir: str) -> Flask:
     map_dir = Path(map_dir)
@@ -17,7 +20,17 @@ def create_app(navigator, map_dir: str) -> Flask:
         meta = json.load(f)
 
     nav_grid = np.load(meta["nav_grid"])
-    planner = PathPlanner(nav_grid, meta["resolution"], meta["origin_x"], meta["origin_y"])
+    
+    cost_grid_path = meta.get("cost_grid")
+    if cost_grid_path and Path(cost_grid_path).exists():
+        cost_grid = np.load(cost_grid_path)
+    else:
+        cost_grid = None
+
+    planner = PathPlanner(nav_grid, cost_grid, meta["resolution"], meta["origin_x"], meta["origin_y"])
+
+    # プランナーをナビゲーターに注入（パス逸脱時のリプラン用）
+    navigator.set_planner(planner)
 
     template_dir = Path(__file__).parent.parent / "templates"
     static_dir = Path(__file__).parent.parent / "static"
@@ -76,13 +89,26 @@ def create_app(navigator, map_dir: str) -> Flask:
         if path is None:
             return jsonify({"error": "No valid path found."}), 400
 
-        navigator.set_path(path)
+        navigator.set_path(path, goal=tuple(goal))
         return jsonify({"ok": True, "waypoints": len(path)})
 
     @app.route("/api/stop", methods=["POST"])
     def stop():
         navigator.stop()
         return jsonify({"ok": True})
+
+    @app.route("/api/initial_pose")
+    def get_initial_pose():
+        return jsonify(navigator.get_initial_pose())
+
+    @app.route("/api/set_initial_pose", methods=["POST"])
+    def set_initial_pose():
+        data = request.json
+        x = float(data["x"])
+        y = float(data["y"])
+        yaw = float(data.get("yaw", 0.0))
+        navigator.set_initial_pose(x, y, yaw)
+        return jsonify({"ok": True, "initial_pose": navigator.get_initial_pose()})
 
     @app.route("/api/saved_points")
     def get_saved_points():
