@@ -68,6 +68,16 @@ class Navigator(Node):
         self._planner = None          # PathPlanner (web_server から注入)
         self._prev_angle_err = None   # 前回の角度偏差（D項用）— None=初回
 
+        # 位置制御用状態
+        self._nav_mode = "position"   # "position" or "velocity"
+        self._pos_state = "IDLE"      # "IDLE", "TURN", "FORWARD"
+        self._pos_target = None       # 現在の目標(x, y)
+        self._pos_start_pose = None   # アクション開始時の姿勢(x, y, yaw)
+        self._pos_target_yaw = 0.0    # 目標角度
+        self._pos_target_dist = 0.0   # 目標距離
+        self._pos_command_sent = False # コマンド送信済みフラグ
+        self._pos_speed = 5.0         # 位置制御時のrad/s (適宜調整)
+
         # 初期位置オフセット: GLIM の (0,0,0) をマップ上のどの位置に対応させるか
         # デフォルトは (0,0,0) = 記録開始位置と同じ場所からナビ開始と仮定
         self._offset_x = 0.0
@@ -203,18 +213,23 @@ class Navigator(Node):
         """PathPlanner を注入。リプラン時に使用する。"""
         self._planner = planner
 
-    def set_path(self, waypoints: list[tuple[float, float]], goal: tuple[float, float] = None):
+    def set_path(self, waypoints: list[tuple[float, float]], goal: tuple[float, float] = None, mode: str = "position"):
         with self._lock:
             self._path = list(waypoints)
             self._path_index = 0
             self._navigating = True
             self._prev_angle_err = None  # D項をリセット
+            self._nav_mode = mode
+            self._pos_state = "TURN" # 位置制御なら最初からTURN
+            self._pos_target = None
+            self._pos_command_sent = False
+            
             if goal is not None:
                 self._goal = goal
             elif waypoints:
                 self._goal = waypoints[-1]
         self._publish_path_viz(waypoints)
-        self.get_logger().info(f"Navigation started: {len(waypoints)} waypoints")
+        self.get_logger().info(f"Navigation started: {len(waypoints)} waypoints, mode: {mode}")
 
     def stop(self):
         with self._lock:
@@ -244,6 +259,7 @@ class Navigator(Node):
             out = {
                 "pose": pose,
                 "navigating": self._navigating,
+                "nav_mode": getattr(self, "_nav_mode", "velocity"),
                 "path_index": self._path_index,
                 "path_length": len(self._path),
                 "remaining": len(self._path) - self._path_index if self._path else 0,
@@ -283,11 +299,112 @@ class Navigator(Node):
         if dist_to_goal < self.GOAL_TOLERANCE:
             self.cmd_pub.publish(Twist())
             if self._ble_sender:
-                self._ble_sender.send_velocity(0.0, 0.0)
+                if self._nav_mode == "position":
+                    # 位置制御停止コマンド（0回転送って止める）
+                    self._ble_sender.send_position_command(0.0, 0.0, 0.0)
+                else:
+                    self._ble_sender.send_velocity(0.0, 0.0)
             with self._lock:
                 self._navigating = False
+                self._pos_state = "IDLE"
             self.get_logger().info("Goal reached!")
             return
+
+        if self._nav_mode == "position":
+            self._control_loop_position(x, y, yaw, path, dist_to_goal)
+        else:
+            self._control_loop_velocity(x, y, yaw, path, dist_to_goal)
+
+    # ---- Position-based step control (TURN -> FORWARD) ----
+    
+    def _control_loop_position(self, x, y, yaw, path, dist_to_goal):
+        """位置制御(pコマンド)でのステップナビゲーション"""
+        # (1) ルックアヘッドターゲットの決定
+        effective_lookahead = min(self.LOOKAHEAD, dist_to_goal * 0.8)
+        effective_lookahead = max(effective_lookahead, 0.2)
+        
+        target = path[-1] # デフォルトはゴール
+        for i in range(self._path_index, len(path)):
+            px, py = path[i]
+            d = math.hypot(px - x, py - y)
+            if d >= effective_lookahead:
+                target = (px, py)
+                with self._lock:
+                    self._path_index = i
+                break
+                
+        # ターゲットが変わった場合、状態をリセットして再旋回
+        if self._pos_target != target:
+            self._pos_target = target
+            self._pos_state = "TURN"
+            self._pos_command_sent = False
+            
+        dx = target[0] - x
+        dy = target[1] - y
+        target_angle = math.atan2(dy, dx)
+        yaw_adjusted = yaw + self.POSE_YAW_OFFSET
+        angle_err = self._normalize_angle(target_angle - yaw_adjusted)
+        dist_to_target = math.hypot(dx, dy)
+        
+        # ステートマシンの実行
+        if self._pos_state == "TURN":
+            if abs(angle_err) < self.ANGLE_DEAD_ZONE:
+                # 向きが十分合っていればFORWARDへ移行
+                self._pos_state = "FORWARD"
+                self._pos_command_sent = False
+                self.get_logger().info("TURN complete. Moving to FORWARD.")
+            else:
+                if not self._pos_command_sent:
+                    # 旋回開始：必要な回転数を計算して送信
+                    # 円弧の長さ: angle_err * (WHEEL_BASE / 2)
+                    turn_dist = angle_err * (self._wheel_base / 2.0)
+                    turn_rot = turn_dist / (2 * math.pi * self._wheel_radius)
+                    
+                    # 旋回時の左右回転数 (右が前進で左が後退、など)
+                    r_rot = turn_rot
+                    l_rot = -turn_rot
+                    
+                    if self._ble_sender:
+                        # BLEへ送信
+                        self._ble_sender.send_position_command(r_rot, l_rot, self._pos_speed)
+                        self.get_logger().info(f"[POS-TURN] err_deg={math.degrees(angle_err):.1f} r_rot={r_rot:.2f} l_rot={l_rot:.2f}")
+                    self._pos_command_sent = True
+                    self._pos_start_pose = (x, y, yaw)
+                else:
+                    # コマンド送信後、実機が向きを変え終わるまで待機
+                    # タイムアウトやスタック検知があれば再送する処理を将来追加
+                    pass
+                    
+        elif self._pos_state == "FORWARD":
+            if dist_to_target < 0.1: # ターゲットに到達したか
+                # 次のポイントを求めるためTURNに戻る
+                self._pos_state = "TURN"
+                self._pos_command_sent = False
+            elif abs(angle_err) > self.TURN_IN_PLACE_THRESH:
+                # 途中で大きくそれた場合はTURNに強制復帰
+                self._pos_state = "TURN"
+                self._pos_command_sent = False
+            else:
+                if not self._pos_command_sent:
+                    # 直進開始：必要な回転数を計算
+                    fwd_rot = dist_to_target / (2 * math.pi * self._wheel_radius)
+                    
+                    # 左右共通
+                    r_rot = fwd_rot
+                    l_rot = fwd_rot
+                    
+                    if self._ble_sender:
+                        self._ble_sender.send_position_command(r_rot, l_rot, self._pos_speed)
+                        self.get_logger().info(f"[POS-FWD] dist={dist_to_target:.2f} r_rot={r_rot:.2f} l_rot={l_rot:.2f}")
+                    self._pos_command_sent = True
+                    self._pos_start_pose = (x, y, yaw)
+                else:
+                    # 直進完了待ち
+                    pass
+
+    # ---- Velocity-based continuous control ----
+
+    def _control_loop_velocity(self, x, y, yaw, path, dist_to_goal):
 
         # ---- 最近傍ベースのルックアヘッド探索 ----
         # まずパス全体から現在位置に最も近いウェイポイントを探す

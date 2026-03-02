@@ -243,6 +243,14 @@
       <div class="mode-btn" data-mode="save" onclick="setMode('save')">地点保存</div>
       <div class="mode-btn" data-mode="initpose" onclick="setMode('initpose')">初期位置</div>
     </div>
+    <div class="panel-title">ナビゲーション設定</div>
+    <div style="margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between;">
+      <span style="font-size: 13px; color: var(--text-dim);">制御方式:</span>
+      <select id="navModeSelect" style="background: var(--surface); color: var(--text); border: 1px solid var(--border); padding: 4px 8px; border-radius: 4px; font-size: 12px;">
+        <option value="position">Position (ステップ動作)</option>
+        <option value="velocity">Velocity (連続追従)</option>
+      </select>
+    </div>
     <div class="btn-group">
       <button class="btn btn-primary" id="btnNavigate" onclick="startNavigation()" disabled>ナビ開始</button>
       <button class="btn btn-outline" id="btnPlan" onclick="planOnly()" disabled>経路確認</button>
@@ -885,10 +893,11 @@ async function planOnly() {
 
 async function startNavigation() {
   if (!goalWorld) return;
-  const res = await fetch('/api/navigate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ goal: goalWorld }) });
+  const modeVal = document.getElementById('navModeSelect').value;
+  const res = await fetch('/api/navigate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ goal: goalWorld, mode: modeVal }) });
   const data = await res.json();
   if (data.error) { toast(data.error, 'error'); return; }
-  toast(`ナビゲーション開始: ${data.waypoints} ウェイポイント`, 'success');
+  toast(`ナビゲーション開始 [${modeVal}]: ${data.waypoints} ウェイポイント`, 'success');
 }
 
 async function stopNavigation() {
@@ -984,10 +993,11 @@ function goToPoint(i) {
 
 async function navigateToPoint(i) {
   goalWorld = [savedPoints[i].x, savedPoints[i].y];
-  const res = await fetch('/api/navigate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ goal: goalWorld }) });
+  const modeVal = document.getElementById('navModeSelect').value;
+  const res = await fetch('/api/navigate', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ goal: goalWorld, mode: modeVal }) });
   const data = await res.json();
   if (data.error) { toast(data.error, 'error'); return; }
-  toast(`${savedPoints[i].name} へナビゲーション開始`, 'success');
+  toast(`${savedPoints[i].name} へナビゲーション開始 [${modeVal}]`, 'success');
 }
 
 async function deletePoint(i) {

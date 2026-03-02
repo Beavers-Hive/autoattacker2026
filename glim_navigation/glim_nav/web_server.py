@@ -79,6 +79,7 @@ def create_app(navigator, map_dir: str) -> Flask:
     def navigate():
         data = request.json
         goal = data.get("goal")
+        mode = data.get("mode", "position")
 
         s = navigator.get_state()
         if s["pose"] is None:
@@ -89,8 +90,8 @@ def create_app(navigator, map_dir: str) -> Flask:
         if path is None:
             return jsonify({"error": "No valid path found."}), 400
 
-        navigator.set_path(path, goal=tuple(goal))
-        return jsonify({"ok": True, "waypoints": len(path)})
+        navigator.set_path(path, goal=tuple(goal), mode=mode)
+        return jsonify({"ok": True, "waypoints": len(path), "mode": mode})
 
     @app.route("/api/stop", methods=["POST"])
     def stop():

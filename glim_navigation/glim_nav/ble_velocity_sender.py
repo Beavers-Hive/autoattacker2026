@@ -252,5 +252,15 @@ class BLEVelocitySender:
         except Exception:
             pass
 
+    def send_position_command(self, r_rotations: float, l_rotations: float, speed_rad_s: float):
+        """Send "pr,l,s" string (rotations, speed) to AutoAttacker. Thread-safe."""
+        if not self._enabled or self._send_queue is None or self._loop is None:
+            return
+        payload = f"p{r_rotations:.4f},{l_rotations:.4f},{speed_rad_s:.4f}"
+        try:
+            self._loop.call_soon_threadsafe(self._send_queue.put_nowait, payload)
+        except Exception:
+            pass
+
     def set_enabled(self, enabled: bool):
         self._enabled = enabled
