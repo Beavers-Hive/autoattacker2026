@@ -36,7 +36,7 @@ class Navigator(Node):
     DISPLAY_YAW_NEGATE = False
     FORWARD_SIGN = 1          # 直進だけ -1（向き合わせは合ってたので角速度にはかけない）
     WHEEL_BASE = 0.6       # m (左右車輪間距離: 実測 600mm)
-    WHEEL_RADIUS = 0.05    # m (車輪半径: 直径 100mm)
+    WHEEL_RADIUS = 0.0508    # m (車輪半径: 直径 100mm)
     LIDAR_FORWARD_OFFSET = 0.3  # m (LiDAR は車軸中心の 300mm 前方に設置)
 
     # ポーズ平滑化・ジャンプ検知パラメータ
@@ -65,6 +65,8 @@ class Navigator(Node):
         self._last_glim_ns = 0    # 最後に /glim_ros/pose を受信した時刻（ns）。0=未受信
         self._glim_pose_count = 0  # GLIM ポーズ受信カウント
         self._glim_jump_count = 0  # ジャンプ拒否カウント
+        self._glim_warmup = 10     # GLIM起動直後の不安定フレームを無視するカウント
+        self._odom_fallback_warned = False  # odomフォールバックの警告済みフラグ
         self._path = []            # list of (x, y) waypoints
         self._path_index = 0
         self._navigating = False
@@ -193,7 +195,14 @@ class Navigator(Node):
                 return
             if (now_ns - self._last_glim_ns) < 1_500_000_000:
                 # 1.5秒以内に GLIM を受信していれば odom は使わない
+                self._odom_fallback_warned = False
                 return
+            # GLIM が 1.5秒以上途絶えた → odom フォールバック
+            if not self._odom_fallback_warned:
+                self._odom_fallback_warned = True
+                self.get_logger().warning(
+                    "GLIM pose lost! Falling back to odom (position may drift)."
+                )
         p = msg.pose.pose
         yaw = self._quat_to_yaw(p.orientation)
         with self._lock:
@@ -205,8 +214,26 @@ class Navigator(Node):
         p = msg.pose
         yaw = self._quat_to_yaw(p.orientation)
         with self._lock:
-            self._last_glim_ns = self.get_clock().now().nanoseconds
             self._glim_pose_count += 1
+
+            # GLIM 起動直後のウォームアップ: 最初の N フレームは不安定なことが多いので無視
+            if self._glim_pose_count <= self._glim_warmup:
+                self._last_glim_ns = self.get_clock().now().nanoseconds
+                self._raw_pose = (p.position.x, p.position.y, yaw)
+                if self._glim_pose_count == self._glim_warmup:
+                    self.get_logger().info(
+                        f"GLIM warmup complete ({self._glim_warmup} frames). "
+                        f"First stable pose: ({p.position.x:.2f}, {p.position.y:.2f})"
+                    )
+                    # オフセットがまだ手動設定されていない場合、GLIMの初回ポーズをマップ原点(0,0,0)とみなす
+                    if not self._offset_set:
+                        self.set_initial_pose(0.0, 0.0, 0.0)
+                        self.get_logger().info(
+                            "Auto-set initial pose: GLIM origin -> map origin (0,0,0)"
+                        )
+                return
+
+            self._last_glim_ns = self.get_clock().now().nanoseconds
             self._raw_pose = (p.position.x, p.position.y, yaw)
             new_pose = self._apply_offset(p.position.x, p.position.y, yaw)
             self._pose = self._smooth_pose(new_pose)

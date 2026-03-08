@@ -214,23 +214,19 @@ def points_to_occupancy_grid(
     raw_obstacle = grid >= occupancy_thresh
     cells_hit = int(raw_obstacle.sum())
 
-    # 3D LiDAR: points are sparse. Give each point a physical "footprint" so
-    # that walls become visible instead of isolated pixels.
-    footprint_radius_m = 0.20   # each point → ~20cm disk (larger for sparse 3D LiDAR)
+    # 3D LiDAR: 各点に最小限のフットプリントを付与
+    # ※ GLIM設定でダウンサンプリングを細かくしているため、大きな膨張は不要
+    footprint_radius_m = 0.05   # each point → ~5cm disk (1ピクセル程度)
     footprint_radius = max(1, int(footprint_radius_m / resolution))
     footprint_struct = _disk_kernel(footprint_radius)
-    blobbed = binary_dilation(raw_obstacle, structure=footprint_struct, iterations=1)
-    cells_after_footprint = int(blobbed.sum())
+    closed = binary_dilation(raw_obstacle, structure=footprint_struct, iterations=1)
+    cells_after_footprint = int(closed.sum())
 
-    # Connect nearby blobs into walls (closing = dilate then erode with same kernel)
-    close_radius_m = 0.8   # connect gaps up to ~0.8m (increased for sparse point clouds)
-    close_radius = max(1, int(close_radius_m / resolution))
-    close_struct = _disk_kernel(close_radius)
-    closed = binary_closing(blobbed, structure=close_struct, iterations=1)
-    cells_after_closing = int(closed.sum())
+    # ※ クロージング処理は壁を過剰に太くするため削除
+    cells_after_closing = cells_after_footprint
 
-    # Safety margin around obstacles (reduced to let tight paths exist)
-    dilate_radius_m = 0.15
+    # Safety margin around obstacles (ロボット半幅程度)
+    dilate_radius_m = 0.10
     dilate_radius = max(1, int(dilate_radius_m / resolution))
     dilate_struct = _disk_kernel(dilate_radius)
     dilated = binary_dilation(closed, structure=dilate_struct, iterations=1)
