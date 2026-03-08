@@ -131,28 +131,45 @@ class Navigator(Node):
 
     # ---- Initial pose ----
 
+    # GLIM→マップの固定座標回転角度
+    # GLIM: X=前方, Y=左方 → マップ: X=右方, Y=上方 (90° CCW)
+    GLIM_TO_MAP_ROTATION = math.pi / 2
+
     def set_initial_pose(self, x: float, y: float, yaw: float):
         """ユーザーがマップ上でクリックした位置をロボットの現在位置として設定。
 
+        (x, y, yaw) はマップ座標系の値。
         GLIM の現在値を基準にオフセットを計算する。
-        GLIM がまだ受信されていなければ (0,0,0) を基準とする。
+        _apply_offset の最後に GLIM_TO_MAP_ROTATION が適用されるため、
+        逆回転してからオフセットを求める。
         """
         with self._lock:
             raw = self._raw_pose or (0.0, 0.0, 0.0)
-            rx, ry, ryaw = raw
-            # オフセット角
-            self._offset_yaw = self._normalize_angle(yaw - ryaw)
-            # _apply_offset(rx,ry,ryaw) == (x,y,yaw) を満たすオフセットを逆算
+            glim_x, glim_y, glim_yaw = raw
+
+            # マップ座標 (x,y,yaw) → 回転前の中間座標 (ix,iy,iyaw) を逆算
+            # _apply_offset は最後に rotation を適用する:
+            #   map_x = -iy, map_y = ix, map_yaw = iyaw + π/2
+            # なので逆変換: ix = y (= map_y), iy = -x (= -map_x)
+            rot = self.GLIM_TO_MAP_ROTATION
+            cos_r = math.cos(-rot)
+            sin_r = math.sin(-rot)
+            ix = x * cos_r - y * sin_r
+            iy = x * sin_r + y * cos_r
+            iyaw = self._normalize_angle(yaw - rot)
+
+            # オフセットを逆算: offset(glim_x, glim_y, glim_yaw) == (ix, iy, iyaw)
+            self._offset_yaw = self._normalize_angle(iyaw - glim_yaw)
             cos_o = math.cos(self._offset_yaw)
             sin_o = math.sin(self._offset_yaw)
-            self._offset_x = x - (rx * cos_o - ry * sin_o)
-            self._offset_y = y - (rx * sin_o + ry * cos_o)
+            self._offset_x = ix - (glim_x * cos_o - glim_y * sin_o)
+            self._offset_y = iy - (glim_x * sin_o + glim_y * cos_o)
             self._offset_set = True
             # 即座にポーズを更新
             self._pose = (x, y, self._normalize_angle(yaw))
         self.get_logger().info(
-            f"Initial pose set: ({x:.2f}, {y:.2f}, yaw={math.degrees(yaw):.1f}°) "
-            f"offset=({self._offset_x:.2f}, {self._offset_y:.2f}, {math.degrees(self._offset_yaw):.1f}°)"
+            f"Initial pose set: map({x:.2f}, {y:.2f}, {math.degrees(yaw):.0f}°) "
+            f"offset=({self._offset_x:.2f}, {self._offset_y:.2f}, {math.degrees(self._offset_yaw):.0f}°)"
         )
 
     def get_initial_pose(self) -> dict:
@@ -165,23 +182,32 @@ class Navigator(Node):
             }
 
     def _apply_offset(self, x: float, y: float, yaw: float) -> tuple:
-        """GLIM 生座標にオフセットを適用してマップ座標に変換。
-        さらに LiDAR→車軸中心のオフセットも補正する。
+        """GLIM 生座標 → マップ座標に変換。
+        1. ユーザーオフセット（位置合わせ）を適用
+        2. LiDAR→車軸中心補正
+        3. GLIM→マップの固定座標回転（90° CCW）
         """
-        # 回転を適用: GLIM の動きをオフセット角だけ回転
+        # 1. ユーザーオフセット
         cos_o = math.cos(self._offset_yaw)
         sin_o = math.sin(self._offset_yaw)
         rx = x * cos_o - y * sin_o + self._offset_x
         ry = x * sin_o + y * cos_o + self._offset_y
         ryaw = self._normalize_angle(yaw + self._offset_yaw)
 
-        # LiDAR→車軸中心: LiDAR は車軸中心の前方 LIDAR_FORWARD_OFFSET にあるので、
-        # ロボットの向き方向に LIDAR_FORWARD_OFFSET だけ「戻す」
+        # 2. LiDAR→車軸中心
         if self.LIDAR_FORWARD_OFFSET != 0.0:
             rx -= self.LIDAR_FORWARD_OFFSET * math.cos(ryaw)
             ry -= self.LIDAR_FORWARD_OFFSET * math.sin(ryaw)
 
-        return (rx, ry, ryaw)
+        # 3. GLIM→マップ座標回転 (X=前方,Y=左方 → X=右方,Y=上方)
+        rot = self.GLIM_TO_MAP_ROTATION
+        cos_r = math.cos(rot)
+        sin_r = math.sin(rot)
+        mx = rx * cos_r - ry * sin_r
+        my = rx * sin_r + ry * cos_r
+        myaw = self._normalize_angle(ryaw + rot)
+
+        return (mx, my, myaw)
 
     # ---- Pose callbacks ----
     # ナビ時は保存マップと一致させるため GLIM のみ使用。GLIM 未受信時は odom も使わない
@@ -219,22 +245,20 @@ class Navigator(Node):
             self._raw_pose = (p.position.x, p.position.y, yaw)
 
             # ウォームアップ完了時: 初回の安定ポーズでオフセット自動設定
-            # ※ set_initial_pose を呼ぶとロック再取得でデッドロックするのでインラインで実行
+            # ※ GLIM_TO_MAP_ROTATION は _apply_offset で常に適用されるため、ここでは不要
             if self._glim_pose_count == self._glim_warmup and not self._offset_set:
                 rx, ry, ryaw = p.position.x, p.position.y, yaw
-                # オフセットを計算: GLIM (rx,ry,ryaw) → マップ (0,0,0) へ
-                # マップはGLIM座標から90°回転(display_x=-Y, display_y=X)されている
-                # → オフセットにπ/2を追加して座標系を合わせる
-                self._offset_yaw = self._normalize_angle(math.pi / 2 - ryaw)
+                # オフセット: GLIM → マップ(0,0,0)。回転は _apply_offset 内で処理
+                self._offset_yaw = self._normalize_angle(0.0 - ryaw)
                 cos_o = math.cos(self._offset_yaw)
                 sin_o = math.sin(self._offset_yaw)
                 self._offset_x = 0.0 - (rx * cos_o - ry * sin_o)
                 self._offset_y = 0.0 - (rx * sin_o + ry * cos_o)
                 self._offset_set = True
-                self._pose = (0.0, 0.0, 0.0)
+                self._pose = (0.0, 0.0, self.GLIM_TO_MAP_ROTATION)
                 self.get_logger().info(
-                    f"GLIM warmup complete. Auto-set offset with 90° rotation: "
-                    f"GLIM({rx:.2f},{ry:.2f},{math.degrees(ryaw):.0f}°) -> map(0,0,0)"
+                    f"GLIM warmup complete. Auto-set offset: "
+                    f"GLIM({rx:.2f},{ry:.2f},{math.degrees(ryaw):.0f}°) -> map(0,0)"
                 )
 
             # 常にポーズを更新（ウォームアップ中もUIに位置を表示）
