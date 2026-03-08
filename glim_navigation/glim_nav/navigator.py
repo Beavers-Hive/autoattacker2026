@@ -132,8 +132,9 @@ class Navigator(Node):
     # ---- Initial pose ----
 
     # GLIM→マップの固定座標回転角度
-    # GLIM: X=前方, Y=左方 → マップ: X=右方, Y=上方 (90° CCW)
-    GLIM_TO_MAP_ROTATION = math.pi / 2
+    # map_converter で点群を90°回転済みのため、ここでの追加回転は不要
+    # ただし実機テストで矢印の向き/位置がずれる場合は調整すること
+    GLIM_TO_MAP_ROTATION = 0
 
     def set_initial_pose(self, x: float, y: float, yaw: float):
         """ユーザーがマップ上でクリックした位置をロボットの現在位置として設定。
