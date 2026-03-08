@@ -233,6 +233,10 @@
       <span class="status-dot" id="dotBle"></span>
       <span id="txtBle">BLE: 取得中...</span>
     </div>
+    <div class="status-row">
+      <span class="status-dot" id="dotGlim"></span>
+      <span id="txtGlim">位置推定品質: -</span>
+    </div>
   </div>
 
   <div class="panel">
@@ -948,6 +952,29 @@ async function pollState() {
     } else {
       dotBle.className = 'status-dot off';
       txtBle.textContent = 'BLE: —';
+    }
+
+    // GLIM health
+    const dotGlim = document.getElementById('dotGlim');
+    const txtGlim = document.getElementById('txtGlim');
+    if (s.glim_health) {
+      const gh = s.glim_health;
+      const qualityMap = {
+        'high': { cls: 'ok', label: '高' },
+        'medium': { cls: 'warn', label: '中' },
+        'low': { cls: 'off', label: '低' },
+        'none': { cls: 'off', label: '未受信' },
+      };
+      const q = qualityMap[gh.quality] || qualityMap['none'];
+      dotGlim.className = `status-dot ${q.cls}`;
+      let detail = `位置推定: ${q.label}`;
+      if (gh.quality !== 'none') {
+        detail += ` (${(gh.age_ms / 1000).toFixed(1)}s前)`;
+      }
+      if (gh.jump_count > 0) {
+        detail += ` ⚠ジャンプ拒否${gh.jump_count}回`;
+      }
+      txtGlim.textContent = detail;
     }
 
     updateButtons();

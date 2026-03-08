@@ -39,6 +39,10 @@ class Navigator(Node):
     WHEEL_RADIUS = 0.05    # m (車輪半径: 直径 100mm)
     LIDAR_FORWARD_OFFSET = 0.3  # m (LiDAR は車軸中心の 300mm 前方に設置)
 
+    # ポーズ平滑化・ジャンプ検知パラメータ
+    POSE_ALPHA = 0.7        # EMA平滑化係数 (1.0=フィルタなし, 0.0=全く動かない)
+    MAX_POSE_JUMP = 1.0     # 1フレームで許容する最大移動距離 (m)。これ以上ジャンプしたら無視
+
     # 減速制御パラメータ
     DECEL_DISTANCE = 0.8   # この距離から減速を開始 (m)
     MIN_LINEAR = 0.03      # 最低直進速度 (m/s) — これ以下にはしない
@@ -59,6 +63,8 @@ class Navigator(Node):
         self._pose = None          # (x, y, yaw)
         self._raw_pose = None      # GLIM 生値 (x, y, yaw) — オフセット適用前
         self._last_glim_ns = 0    # 最後に /glim_ros/pose を受信した時刻（ns）。0=未受信
+        self._glim_pose_count = 0  # GLIM ポーズ受信カウント
+        self._glim_jump_count = 0  # ジャンプ拒否カウント
         self._path = []            # list of (x, y) waypoints
         self._path_index = 0
         self._navigating = False
@@ -76,6 +82,7 @@ class Navigator(Node):
         self._pos_target_yaw = 0.0    # 目標角度
         self._pos_target_dist = 0.0   # 目標距離
         self._pos_command_sent = False # コマンド送信済みフラグ
+        self._pos_cmd_time = 0.0       # コマンド送信時刻（タイムアウト検知用）
         self._pos_speed = 5.0         # 位置制御時のrad/s (適宜調整)
 
         # 初期位置オフセット: GLIM の (0,0,0) をマップ上のどの位置に対応させるか
@@ -191,15 +198,48 @@ class Navigator(Node):
         yaw = self._quat_to_yaw(p.orientation)
         with self._lock:
             self._raw_pose = (p.position.x, p.position.y, yaw)
-            self._pose = self._apply_offset(p.position.x, p.position.y, yaw)
+            new_pose = self._apply_offset(p.position.x, p.position.y, yaw)
+            self._pose = self._smooth_pose(new_pose)
 
     def _pose_cb(self, msg: PoseStamped):
         p = msg.pose
         yaw = self._quat_to_yaw(p.orientation)
         with self._lock:
             self._last_glim_ns = self.get_clock().now().nanoseconds
+            self._glim_pose_count += 1
             self._raw_pose = (p.position.x, p.position.y, yaw)
-            self._pose = self._apply_offset(p.position.x, p.position.y, yaw)
+            new_pose = self._apply_offset(p.position.x, p.position.y, yaw)
+            self._pose = self._smooth_pose(new_pose)
+
+    def _smooth_pose(self, new_pose: tuple) -> tuple:
+        """EMA平滑化フィルタ + ジャンプ検知。ロック保持中に呼ぶこと。"""
+        nx, ny, nyaw = new_pose
+
+        if self._pose is None:
+            # 初回はそのまま採用
+            return new_pose
+
+        ox, oy, oyaw = self._pose
+        jump = math.hypot(nx - ox, ny - oy)
+
+        # ジャンプ検知: 物理的にありえない距離をジャンプしたら無視
+        if jump > self.MAX_POSE_JUMP:
+            self._glim_jump_count += 1
+            self.get_logger().warning(
+                f"Pose jump rejected: {jump:.2f}m (max={self.MAX_POSE_JUMP}m) "
+                f"old=({ox:.2f},{oy:.2f}) new=({nx:.2f},{ny:.2f})"
+            )
+            return self._pose  # 前の値を維持
+
+        # EMA 平滑化
+        a = self.POSE_ALPHA
+        sx = a * nx + (1 - a) * ox
+        sy = a * ny + (1 - a) * oy
+        # 角度の EMA は circular mean で計算
+        syaw = self._normalize_angle(
+            oyaw + a * self._normalize_angle(nyaw - oyaw)
+        )
+        return (sx, sy, syaw)
 
     @staticmethod
     def _quat_to_yaw(q) -> float:
@@ -223,6 +263,7 @@ class Navigator(Node):
             self._pos_state = "TURN" # 位置制御なら最初からTURN
             self._pos_target = None
             self._pos_command_sent = False
+            self._pos_cmd_time = 0.0
             
             if goal is not None:
                 self._goal = goal
@@ -256,6 +297,23 @@ class Navigator(Node):
                 if self.DISPLAY_YAW_NEGATE:
                     yaw = -yaw
                 pose = (x, y, self._normalize_angle(yaw + self.DISPLAY_YAW_OFFSET))
+
+            # GLIM ヘルス情報
+            now_ns = self.get_clock().now().nanoseconds
+            glim_age_ms = -1  # 未受信
+            if self._last_glim_ns > 0:
+                glim_age_ms = (now_ns - self._last_glim_ns) / 1_000_000  # ms
+
+            # 位置推定品質: high/medium/low
+            if glim_age_ms < 0:
+                pose_quality = "none"  # 未受信
+            elif glim_age_ms < 500:
+                pose_quality = "high"
+            elif glim_age_ms < 2000:
+                pose_quality = "medium"
+            else:
+                pose_quality = "low"
+
             out = {
                 "pose": pose,
                 "navigating": self._navigating,
@@ -263,6 +321,12 @@ class Navigator(Node):
                 "path_index": self._path_index,
                 "path_length": len(self._path),
                 "remaining": len(self._path) - self._path_index if self._path else 0,
+                "glim_health": {
+                    "pose_count": self._glim_pose_count,
+                    "jump_count": self._glim_jump_count,
+                    "age_ms": round(glim_age_ms, 0),
+                    "quality": pose_quality,
+                },
             }
         if self._ble_sender is not None:
             out["ble"] = self._ble_sender.get_status()
@@ -315,15 +379,35 @@ class Navigator(Node):
         else:
             self._control_loop_velocity(x, y, yaw, path, dist_to_goal)
 
-    # ---- Position-based step control (TURN -> FORWARD) ----
-    
+    # ---- Position-based step control ----
+    # ステートマシン: TURN → WAIT_TURN → FORWARD → WAIT_FWD → (次のターゲット)
+    #
+    # ★ 完了検知:
+    #   M5Stack からの「完了通知」は存在しない。GLIM のポーズ変化から推定する:
+    #   - WAIT_TURN: 角度偏差が ANGLE_DEAD_ZONE 以下 → 旋回完了
+    #   - WAIT_FWD:  ターゲットとの距離が GOAL_TOLERANCE 以下 → 直進完了
+    #
+    # ★ 二重送信防止:
+    #   タイムアウト時はまず STOP コマンド (p0,0,0) を送り前の動作をキャンセル。
+    #   0.3秒のセトリング後に最新ポーズから新しいコマンドを計算・送信する。
+    #   → 万が一 STOP が遅れて前のコマンドが完了していても、
+    #     新しいコマンドは最新ポーズ基準なので安全。
+
+    # 位置制御パラメータ
+    POS_TURN_TIMEOUT = 3.0       # 旋回完了待ちタイムアウト (秒)
+    POS_FWD_TIMEOUT = 8.0        # 直進完了待ちタイムアウト (秒)
+    POS_FWD_ANGLE_CORRECTION = 0.3  # 直進中角度補正閾値 (rad ≈ 17°)
+    POS_SETTLE_TIME = 0.3        # STOP 後に次のコマンドを送るまでの待ち時間 (秒)
+
     def _control_loop_position(self, x, y, yaw, path, dist_to_goal):
         """位置制御(pコマンド)でのステップナビゲーション"""
+        import time as _time
+
         # (1) ルックアヘッドターゲットの決定
         effective_lookahead = min(self.LOOKAHEAD, dist_to_goal * 0.8)
         effective_lookahead = max(effective_lookahead, 0.2)
-        
-        target = path[-1] # デフォルトはゴール
+
+        target = path[-1]  # デフォルトはゴール
         for i in range(self._path_index, len(path)):
             px, py = path[i]
             d = math.hypot(px - x, py - y)
@@ -332,75 +416,149 @@ class Navigator(Node):
                 with self._lock:
                     self._path_index = i
                 break
-                
-        # ターゲットが変わった場合、状態をリセットして再旋回
-        if self._pos_target != target:
+
+        # ターゲットが変わった場合、STOP してから TURN へリセット
+        if self._pos_target is None or math.hypot(
+            target[0] - self._pos_target[0], target[1] - self._pos_target[1]
+        ) > 0.05:
+            if self._pos_state in ("WAIT_TURN", "WAIT_FWD"):
+                self._send_stop_command()
             self._pos_target = target
             self._pos_state = "TURN"
-            self._pos_command_sent = False
-            
+            self._pos_cmd_time = 0.0
+
         dx = target[0] - x
         dy = target[1] - y
         target_angle = math.atan2(dy, dx)
         yaw_adjusted = yaw + self.POSE_YAW_OFFSET
         angle_err = self._normalize_angle(target_angle - yaw_adjusted)
         dist_to_target = math.hypot(dx, dy)
-        
-        # ステートマシンの実行
+        now = _time.monotonic()
+
+        # ========================
+        # TURN: 旋回コマンドを送信
+        # ========================
         if self._pos_state == "TURN":
             if abs(angle_err) < self.ANGLE_DEAD_ZONE:
-                # 向きが十分合っていればFORWARDへ移行
+                # 既に向きが合っている → 直接 FORWARD へ
                 self._pos_state = "FORWARD"
-                self._pos_command_sent = False
-                self.get_logger().info("TURN complete. Moving to FORWARD.")
+                self._pos_cmd_time = 0.0
             else:
-                if not self._pos_command_sent:
-                    # 旋回開始：必要な回転数を計算して送信
-                    # 円弧の長さ: angle_err * (WHEEL_BASE / 2)
-                    turn_dist = angle_err * (self._wheel_base / 2.0)
-                    turn_rot = turn_dist / (2 * math.pi * self._wheel_radius)
-                    
-                    # 旋回時の左右回転数 (右が前進で左が後退、など)
-                    r_rot = turn_rot
-                    l_rot = -turn_rot
-                    
-                    if self._ble_sender:
-                        # BLEへ送信
-                        self._ble_sender.send_position_command(r_rot, l_rot, self._pos_speed)
-                        self.get_logger().info(f"[POS-TURN] err_deg={math.degrees(angle_err):.1f} r_rot={r_rot:.2f} l_rot={l_rot:.2f}")
-                    self._pos_command_sent = True
-                    self._pos_start_pose = (x, y, yaw)
-                else:
-                    # コマンド送信後、実機が向きを変え終わるまで待機
-                    # タイムアウトやスタック検知があれば再送する処理を将来追加
-                    pass
-                    
+                # STOP 後のセトリング待ち
+                if self._pos_cmd_time > 0 and (now - self._pos_cmd_time) < self.POS_SETTLE_TIME:
+                    return  # まだ STOP のセトリング中
+                self._send_turn_command(angle_err, x, y, yaw)
+                self._pos_state = "WAIT_TURN"
+
+        # ========================================
+        # WAIT_TURN: 旋回の完了をポーズから検知
+        # ========================================
+        elif self._pos_state == "WAIT_TURN":
+            if abs(angle_err) < self.ANGLE_DEAD_ZONE:
+                # ✅ 完了: 向きが合った
+                self._pos_state = "FORWARD"
+                self._pos_cmd_time = 0.0
+                self.get_logger().info("TURN complete (pose confirmed). Moving to FORWARD.")
+            else:
+                elapsed = now - self._pos_cmd_time
+                if elapsed > self.POS_TURN_TIMEOUT:
+                    # ⏰ タイムアウト: STOP → セトリング → TURN で再計算
+                    self.get_logger().warning(
+                        f"[WAIT_TURN] Timeout {elapsed:.1f}s "
+                        f"(remaining err {math.degrees(angle_err):.1f}°). "
+                        f"Sending STOP then retry."
+                    )
+                    self._send_stop_command()
+                    self._pos_state = "TURN"
+                    self._pos_cmd_time = now  # セトリング用タイマー開始
+
+        # ==============================
+        # FORWARD: 直進コマンドを送信
+        # ==============================
         elif self._pos_state == "FORWARD":
-            if dist_to_target < 0.1: # ターゲットに到達したか
-                # 次のポイントを求めるためTURNに戻る
+            if dist_to_target < self.GOAL_TOLERANCE:
+                # 既にターゲット付近
                 self._pos_state = "TURN"
-                self._pos_command_sent = False
+                self._pos_cmd_time = 0.0
             elif abs(angle_err) > self.TURN_IN_PLACE_THRESH:
-                # 途中で大きくそれた場合はTURNに強制復帰
+                # 大きくずれている → TURN に戻る
                 self._pos_state = "TURN"
-                self._pos_command_sent = False
+                self._pos_cmd_time = 0.0
+                self.get_logger().info(
+                    f"[FORWARD] Angle deviation {math.degrees(angle_err):.0f}°, switching to TURN"
+                )
             else:
-                if not self._pos_command_sent:
-                    # 直進開始：必要な回転数を計算
-                    fwd_rot = dist_to_target / (2 * math.pi * self._wheel_radius)
-                    
-                    # 左右共通
-                    r_rot = fwd_rot
-                    l_rot = fwd_rot
-                    
-                    if self._ble_sender:
-                        self._ble_sender.send_position_command(r_rot, l_rot, self._pos_speed)
-                        self.get_logger().info(f"[POS-FWD] dist={dist_to_target:.2f} r_rot={r_rot:.2f} l_rot={l_rot:.2f}")
-                    self._pos_command_sent = True
-                    self._pos_start_pose = (x, y, yaw)
-                else:
-                    # 直進完了待ち
-                    pass
+                # STOP 後のセトリング待ち
+                if self._pos_cmd_time > 0 and (now - self._pos_cmd_time) < self.POS_SETTLE_TIME:
+                    return
+                self._send_forward_command(dist_to_target, x, y, yaw)
+                self._pos_state = "WAIT_FWD"
+
+        # ========================================
+        # WAIT_FWD: 直進の完了をポーズから検知
+        # ========================================
+        elif self._pos_state == "WAIT_FWD":
+            if dist_to_target < self.GOAL_TOLERANCE:
+                # ✅ 完了: ターゲットに到着
+                self._pos_state = "TURN"
+                self._pos_cmd_time = 0.0
+                self.get_logger().info(f"[WAIT_FWD] Target reached (dist={dist_to_target:.2f}m)")
+            elif abs(angle_err) > self.POS_FWD_ANGLE_CORRECTION:
+                # 角度ずれ → STOP してから TURN で補正
+                self.get_logger().info(
+                    f"[WAIT_FWD] Angle correction needed ({math.degrees(angle_err):.0f}°). STOP then TURN."
+                )
+                self._send_stop_command()
+                self._pos_state = "TURN"
+                self._pos_cmd_time = now
+            else:
+                elapsed = now - self._pos_cmd_time
+                if elapsed > self.POS_FWD_TIMEOUT:
+                    # ⏰ タイムアウト: STOP → セトリング → FORWARD で再計算
+                    self.get_logger().warning(
+                        f"[WAIT_FWD] Timeout {elapsed:.1f}s "
+                        f"(remaining {dist_to_target:.2f}m). "
+                        f"Sending STOP then retry."
+                    )
+                    self._send_stop_command()
+                    self._pos_state = "FORWARD"
+                    self._pos_cmd_time = now
+
+    def _send_stop_command(self):
+        """STOP コマンド (p0,0,0) を送信して現在の動作をキャンセル"""
+        if self._ble_sender:
+            self._ble_sender.send_position_command(0.0, 0.0, 0.0)
+            self.get_logger().info("[POS] STOP command sent")
+
+    def _send_turn_command(self, angle_err, x, y, yaw):
+        """旋回コマンドを計算して送信"""
+        import time as _time
+        turn_dist = angle_err * (self._wheel_base / 2.0)
+        turn_rot = turn_dist / (2 * math.pi * self._wheel_radius)
+        r_rot = turn_rot
+        l_rot = -turn_rot
+        if self._ble_sender:
+            self._ble_sender.send_position_command(r_rot, l_rot, self._pos_speed)
+            self.get_logger().info(
+                f"[POS-TURN] err={math.degrees(angle_err):.1f}° r={r_rot:.2f} l={l_rot:.2f}"
+            )
+        self._pos_start_pose = (x, y, yaw)
+        self._pos_cmd_time = _time.monotonic()
+
+    def _send_forward_command(self, dist_to_target, x, y, yaw):
+        """直進コマンドを計算して送信"""
+        import time as _time
+        max_step = min(dist_to_target, self.LOOKAHEAD)
+        fwd_rot = max_step / (2 * math.pi * self._wheel_radius)
+        r_rot = fwd_rot
+        l_rot = fwd_rot
+        if self._ble_sender:
+            self._ble_sender.send_position_command(r_rot, l_rot, self._pos_speed)
+            self.get_logger().info(
+                f"[POS-FWD] dist={dist_to_target:.2f} step={max_step:.2f} r={r_rot:.2f} l={l_rot:.2f}"
+            )
+        self._pos_start_pose = (x, y, yaw)
+        self._pos_cmd_time = _time.monotonic()
 
     # ---- Velocity-based continuous control ----
 

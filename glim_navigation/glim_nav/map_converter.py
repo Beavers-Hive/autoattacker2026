@@ -27,6 +27,7 @@ def read_glim_dump(dump_dir: str) -> np.ndarray:
         if len(raw) == 0:
             continue
         local_pts = np.frombuffer(raw, dtype=np.float32).reshape(-1, 3)
+        print(f"    Submap {sdir.name}: {len(local_pts)} points")
 
         T = np.eye(4)
         if data_path.exists():
@@ -215,14 +216,14 @@ def points_to_occupancy_grid(
 
     # 3D LiDAR: points are sparse. Give each point a physical "footprint" so
     # that walls become visible instead of isolated pixels.
-    footprint_radius_m = 0.12   # each point → ~12cm disk
+    footprint_radius_m = 0.20   # each point → ~20cm disk (larger for sparse 3D LiDAR)
     footprint_radius = max(1, int(footprint_radius_m / resolution))
     footprint_struct = _disk_kernel(footprint_radius)
     blobbed = binary_dilation(raw_obstacle, structure=footprint_struct, iterations=1)
     cells_after_footprint = int(blobbed.sum())
 
     # Connect nearby blobs into walls (closing = dilate then erode with same kernel)
-    close_radius_m = 0.5   # connect gaps up to ~0.5m
+    close_radius_m = 0.8   # connect gaps up to ~0.8m (increased for sparse point clouds)
     close_radius = max(1, int(close_radius_m / resolution))
     close_struct = _disk_kernel(close_radius)
     closed = binary_closing(blobbed, structure=close_struct, iterations=1)
@@ -321,7 +322,7 @@ def pcd_to_occupancy_grid(
     resolution: float = 0.05,
     z_min: float = -0.3,
     z_max: float = 2.0,
-    occupancy_thresh: int = 3,
+    occupancy_thresh: int = 1,
 ) -> dict:
     """Convert a PCD file to occupancy grid (convenience wrapper)."""
     points = read_pcd(pcd_path)
@@ -334,7 +335,7 @@ def glim_dump_to_occupancy_grid(
     resolution: float = 0.05,
     z_min: float = -0.3,
     z_max: float = 2.0,
-    occupancy_thresh: int = 3,
+    occupancy_thresh: int = 1,
 ) -> dict:
     """Convert a GLIM dump directory to occupancy grid."""
     points = read_glim_dump(dump_dir)
