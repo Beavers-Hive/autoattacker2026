@@ -512,7 +512,7 @@ function draw() {
     // Direction arrow
     ctx.save();
     ctx.translate(rx, ry);
-    ctx.rotate(-robotPose.yaw + Math.PI / 2 + Math.PI);
+    ctx.rotate(-robotPose.yaw + Math.PI / 2);
     ctx.beginPath();
     ctx.moveTo(0, -12);
     ctx.lineTo(-8, 8);

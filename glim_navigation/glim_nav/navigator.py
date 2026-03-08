@@ -32,7 +32,7 @@ class Navigator(Node):
     RIGHT_WHEEL_REVERSED = True  # True = R にマイナスをかけて送る（逆取り付け対応）
     REVERSE_LEFT_RIGHT = True  # 左右逆なら True にすると角速度を反転
     POSE_YAW_OFFSET = 0              # 制御用: LiDARの向き＝ロボットの前方なのでオフセット不要
-    DISPLAY_YAW_OFFSET = math.pi  # 表示: 地図の左右を合わせる（逆なら 0 に）
+    DISPLAY_YAW_OFFSET = 0     # 表示: 座標回転はoffset_yawに含まれるため追加不要
     DISPLAY_YAW_NEGATE = False
     FORWARD_SIGN = 1          # 直進だけ -1（向き合わせは合ってたので角速度にはかけない）
     WHEEL_BASE = 0.6       # m (左右車輪間距離: 実測 600mm)
@@ -223,7 +223,9 @@ class Navigator(Node):
             if self._glim_pose_count == self._glim_warmup and not self._offset_set:
                 rx, ry, ryaw = p.position.x, p.position.y, yaw
                 # オフセットを計算: GLIM (rx,ry,ryaw) → マップ (0,0,0) へ
-                self._offset_yaw = self._normalize_angle(0.0 - ryaw)
+                # マップはGLIM座標から90°回転(display_x=-Y, display_y=X)されている
+                # → オフセットにπ/2を追加して座標系を合わせる
+                self._offset_yaw = self._normalize_angle(math.pi / 2 - ryaw)
                 cos_o = math.cos(self._offset_yaw)
                 sin_o = math.sin(self._offset_yaw)
                 self._offset_x = 0.0 - (rx * cos_o - ry * sin_o)
@@ -231,7 +233,7 @@ class Navigator(Node):
                 self._offset_set = True
                 self._pose = (0.0, 0.0, 0.0)
                 self.get_logger().info(
-                    f"GLIM warmup complete. Auto-set offset: "
+                    f"GLIM warmup complete. Auto-set offset with 90° rotation: "
                     f"GLIM({rx:.2f},{ry:.2f},{math.degrees(ryaw):.0f}°) -> map(0,0,0)"
                 )
 
