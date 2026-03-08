@@ -207,6 +207,14 @@ class Navigator(Node):
         my = rx * sin_r + ry * cos_r
         myaw = self._normalize_angle(ryaw + rot)
 
+        # デバッグ: 最初の数回だけ変換ログを出力
+        if self._glim_pose_count <= self._glim_warmup + 2:
+            self.get_logger().info(
+                f"[COORD] GLIM({x:.2f},{y:.2f},{math.degrees(yaw):.0f}°) "
+                f"-> offset({rx:.2f},{ry:.2f}) "
+                f"-> map({mx:.2f},{my:.2f},{math.degrees(myaw):.0f}°)"
+            )
+
         return (mx, my, myaw)
 
     # ---- Pose callbacks ----
