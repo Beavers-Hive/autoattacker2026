@@ -186,12 +186,14 @@ def points_to_occupancy_grid(
 
     total_points = len(points)
     mask = (points[:, 2] >= z_min) & (points[:, 2] <= z_max)
-    pts_filtered = points[mask, :2]  # GLIM座標 (X=前方, Y=左方)
+    pts_filtered = points[mask, :2]  # GLIM座標
 
-    # 座標系回転: GLIM (X=前方, Y=左方) → 表示 (X=右方, Y=上方)
-    # display_x = -GLIM_y  (左方 → 左が負 → 右が正)
-    # display_y = GLIM_x   (前方 → 上方)
-    pts2d = np.column_stack([-pts_filtered[:, 1], pts_filtered[:, 0]])
+    # 座標系回転: LiDAR取付方向の補正
+    # LiDARが実機に対して90°回転: GLIM_X=実機LEFT, GLIM_-Y=実機FORWARD
+    # 180°回転: display_x = -GLIM_x, display_y = -GLIM_y
+    # → 実機FORWARD(GLIM -Y) → display +Y (上) ✓
+    # → 実機LEFT(GLIM +X) → display -X (左) ✓
+    pts2d = np.column_stack([-pts_filtered[:, 0], -pts_filtered[:, 1]])
 
     print(f"  Total 3D points: {total_points}")
     print(f"  Points in z=[{z_min}, {z_max}]: {len(pts2d)} ({100*len(pts2d)/max(total_points,1):.1f}%)")
