@@ -244,6 +244,11 @@ class Navigator(Node):
                 )
         p = msg.pose.pose
         yaw = self._quat_to_yaw(p.orientation)
+        
+        # LiDARは実機に対して+90度回転(X=LEFT)して取り付けられているため
+        # GLIM(LiDAR)のyawから90度(pi/2)を引いてロボット本体のyawに変換する
+        yaw = self._normalize_angle(yaw - math.pi / 2.0)
+        
         with self._lock:
             self._raw_pose = (p.position.x, p.position.y, yaw)
             new_pose = self._apply_offset(p.position.x, p.position.y, yaw)
@@ -252,6 +257,11 @@ class Navigator(Node):
     def _pose_cb(self, msg: PoseStamped):
         p = msg.pose
         yaw = self._quat_to_yaw(p.orientation)
+        
+        # LiDARは実機に対して+90度回転(X=LEFT)して取り付けられているため
+        # GLIM(LiDAR)のyawから90度(pi/2)を引いてロボット本体のyawに変換する
+        yaw = self._normalize_angle(yaw - math.pi / 2.0)
+        
         with self._lock:
             self._glim_pose_count += 1
             self._last_glim_ns = self.get_clock().now().nanoseconds
