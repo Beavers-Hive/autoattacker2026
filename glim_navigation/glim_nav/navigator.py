@@ -40,8 +40,8 @@ class Navigator(Node):
     LIDAR_FORWARD_OFFSET = 0.3  # m (LiDAR は車軸中心の 300mm 前方に設置)
 
     # ポーズ平滑化・ジャンプ検知パラメータ
-    POSE_ALPHA = 0.7        # EMA平滑化係数 (1.0=フィルタなし, 0.0=全く動かない)
-    MAX_POSE_JUMP = 1.0     # 1フレームで許容する最大移動距離 (m)。これ以上ジャンプしたら無視
+    POSE_ALPHA = 0.8        # EMA平滑化係数 (1.0=フィルタなし, 0.0=全く動かない)
+    MAX_POSE_JUMP = 1.5     # 1フレームで許容する最大移動距離 (m)。これ以上ジャンプしたら無視
 
     # 減速制御パラメータ
     DECEL_DISTANCE = 0.8   # この距離から減速を開始 (m)
@@ -85,7 +85,7 @@ class Navigator(Node):
         self._pos_target_dist = 0.0   # 目標距離
         self._pos_command_sent = False # コマンド送信済みフラグ
         self._pos_cmd_time = 0.0       # コマンド送信時刻（タイムアウト検知用）
-        self._pos_speed = 5.0         # 位置制御時のrad/s (適宜調整)
+        self._pos_speed = 1.0         # 位置制御時のrad/s (適宜調整)
 
         # 初期位置オフセット: GLIM の (0,0,0) をマップ上のどの位置に対応させるか
         # デフォルトは (0,0,0) = 記録開始位置と同じ場所からナビ開始と仮定
@@ -149,9 +149,7 @@ class Navigator(Node):
             glim_x, glim_y, glim_yaw = raw
 
             # マップ座標 (x,y,yaw) → 回転前の中間座標 (ix,iy,iyaw) を逆算
-            # _apply_offset は最後に rotation を適用する:
-            #   map_x = -iy, map_y = ix, map_yaw = iyaw + π/2
-            # なので逆変換: ix = y (= map_y), iy = -x (= -map_x)
+            # _apply_offset は最後に rotation を適用する
             rot = self.GLIM_TO_MAP_ROTATION
             cos_r = math.cos(-rot)
             sin_r = math.sin(-rot)
@@ -159,12 +157,18 @@ class Navigator(Node):
             iy = x * sin_r + y * cos_r
             iyaw = self._normalize_angle(yaw - rot)
 
-            # オフセットを逆算: offset(glim_x, glim_y, glim_yaw) == (ix, iy, iyaw)
+            # _apply_offset にて ry_inter, rx_inter から LIDAR_FORWARD_OFFSET を引いて
+            # (ix, iy) が完成するため、(rx_inter, ry_inter) を逆算する
+            rx_inter = ix + self.LIDAR_FORWARD_OFFSET * math.cos(iyaw)
+            ry_inter = iy + self.LIDAR_FORWARD_OFFSET * math.sin(iyaw)
+
             self._offset_yaw = self._normalize_angle(iyaw - glim_yaw)
             cos_o = math.cos(self._offset_yaw)
             sin_o = math.sin(self._offset_yaw)
-            self._offset_x = ix - (glim_x * cos_o - glim_y * sin_o)
-            self._offset_y = iy - (glim_x * sin_o + glim_y * cos_o)
+            
+            # glim_x, glim_y とオフセットから (rx_inter, ry_inter) となるよう逆算
+            self._offset_x = rx_inter - (glim_x * cos_o - glim_y * sin_o)
+            self._offset_y = ry_inter - (glim_x * sin_o + glim_y * cos_o)
             self._offset_set = True
             # 即座にポーズを更新
             self._pose = (x, y, self._normalize_angle(yaw))
@@ -256,18 +260,29 @@ class Navigator(Node):
             # ウォームアップ完了時: 初回の安定ポーズでオフセット自動設定
             # ※ GLIM_TO_MAP_ROTATION は _apply_offset で常に適用されるため、ここでは不要
             if self._glim_pose_count == self._glim_warmup and not self._offset_set:
-                rx, ry, ryaw = p.position.x, p.position.y, yaw
-                # オフセット: GLIM → マップ(0,0,0)。回転は _apply_offset 内で処理
-                self._offset_yaw = self._normalize_angle(0.0 - ryaw)
+                gx, gy, gyaw = p.position.x, p.position.y, yaw
+                
+                # 自動初期化では、録画開始時のロボットはマップ上で上を向いている（+Y = pi/2）とする
+                target_map_yaw = math.pi / 2.0
+                target_iyaw = self._normalize_angle(target_map_yaw - self.GLIM_TO_MAP_ROTATION)
+                
+                self._offset_yaw = self._normalize_angle(target_iyaw - gyaw)
                 cos_o = math.cos(self._offset_yaw)
                 sin_o = math.sin(self._offset_yaw)
-                self._offset_x = 0.0 - (rx * cos_o - ry * sin_o)
-                self._offset_y = 0.0 - (rx * sin_o + ry * cos_o)
+                
+                # _apply_offsetを通ったあとの座標が (0,0) になるための rx_inter, ry_inter を逆算
+                # (mx, my) = (0,0) なので、(ix, iy) = (0,0) になる。
+                # したがって、rx_inter = LIDAR_FORWARD_OFFSET * cos(target_iyaw) など。
+                rx_inter = self.LIDAR_FORWARD_OFFSET * math.cos(target_iyaw)
+                ry_inter = self.LIDAR_FORWARD_OFFSET * math.sin(target_iyaw)
+                
+                self._offset_x = rx_inter - (gx * cos_o - gy * sin_o)
+                self._offset_y = ry_inter - (gx * sin_o + gy * cos_o)
                 self._offset_set = True
-                self._pose = (0.0, 0.0, self.GLIM_TO_MAP_ROTATION)
+                self._pose = (0.0, 0.0, target_map_yaw)
                 self.get_logger().info(
                     f"GLIM warmup complete. Auto-set offset: "
-                    f"GLIM({rx:.2f},{ry:.2f},{math.degrees(ryaw):.0f}°) -> map(0,0)"
+                    f"GLIM({gx:.2f},{gy:.2f},{math.degrees(gyaw):.0f}°) -> map(0,0, 90°)"
                 )
 
             # 常にポーズを更新（ウォームアップ中もUIに位置を表示）
