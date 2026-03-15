@@ -482,8 +482,8 @@ class Navigator(Node):
     #     新しいコマンドは最新ポーズ基準なので安全。
 
     # 位置制御パラメータ
-    POS_TURN_TIMEOUT = 3.0       # 旋回完了待ちタイムアウト (秒)
-    POS_FWD_TIMEOUT = 8.0        # 直進完了待ちタイムアウト (秒)
+    POS_TURN_TIMEOUT = 2.0       # 旋回完了待ちタイムアウト (秒)
+    POS_FWD_TIMEOUT = 2.0        # 直進完了待ちタイムアウト (秒)
     POS_FWD_ANGLE_CORRECTION = 0.3  # 直進中角度補正閾値 (rad ≈ 17°)
     POS_SETTLE_TIME = 0.3        # STOP 後に次のコマンドを送るまでの待ち時間 (秒)
 
