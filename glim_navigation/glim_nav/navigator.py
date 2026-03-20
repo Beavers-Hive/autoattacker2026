@@ -132,9 +132,9 @@ class Navigator(Node):
     # ---- Initial pose ----
 
     # GLIM→マップの固定座標回転角度
-    # LiDARが実機に対して90°回転取付: GLIM_X=実機LEFT, GLIM_-Y=実機FORWARD
-    # 180°回転でmap_converterと一致させる
-    GLIM_TO_MAP_ROTATION = math.pi
+    # LiDARは実機に対して-90°回転取付: GLIM_X=実機RIGHT, GLIM_Y=実機FORWARD
+    # マップはGLIM生座標で作成されるため追加回転は不要
+    GLIM_TO_MAP_ROTATION = 0
 
     def set_initial_pose(self, x: float, y: float, yaw: float):
         """ユーザーがマップ上でクリックした位置をロボットの現在位置として設定。
@@ -190,7 +190,7 @@ class Navigator(Node):
         """GLIM 生座標 → マップ座標に変換。
         1. ユーザーオフセット（位置合わせ）を適用
         2. LiDAR→車軸中心補正
-        3. GLIM→マップの固定座標回転（90° CCW）
+        3. GLIM→マップの固定座標回転（マップはGLIM生座標なので現在は不要=0）
         """
         # 1. ユーザーオフセット
         cos_o = math.cos(self._offset_yaw)
@@ -245,9 +245,9 @@ class Navigator(Node):
         p = msg.pose.pose
         yaw = self._quat_to_yaw(p.orientation)
         
-        # LiDARは実機に対して+90度回転(X=LEFT)して取り付けられているため
-        # GLIM(LiDAR)のyawから90度(pi/2)を引いてロボット本体のyawに変換する
-        yaw = self._normalize_angle(yaw - math.pi / 2.0)
+        # LiDARは実機に対して-90度回転(X=RIGHT)して取り付けられているため
+        # GLIM(LiDAR)のyawに90度(pi/2)を足してロボット本体のyawに変換する
+        yaw = self._normalize_angle(yaw + math.pi / 2.0)
         
         with self._lock:
             self._raw_pose = (p.position.x, p.position.y, yaw)
@@ -258,9 +258,9 @@ class Navigator(Node):
         p = msg.pose
         yaw = self._quat_to_yaw(p.orientation)
         
-        # LiDARは実機に対して+90度回転(X=LEFT)して取り付けられているため
-        # GLIM(LiDAR)のyawから90度(pi/2)を引いてロボット本体のyawに変換する
-        yaw = self._normalize_angle(yaw - math.pi / 2.0)
+        # LiDARは実機に対して-90度回転(X=RIGHT)して取り付けられているため
+        # GLIM(LiDAR)のyawに90度(pi/2)を足してロボット本体のyawに変換する
+        yaw = self._normalize_angle(yaw + math.pi / 2.0)
         
         with self._lock:
             self._glim_pose_count += 1
