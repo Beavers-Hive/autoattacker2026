@@ -499,6 +499,18 @@ class Navigator(Node):
                     except Exception as e:
                         self.get_logger().warning(f"Sleep request {i+1}/3 failed: {e}")
             threading.Thread(target=_send_sleep_requests, daemon=True).start()
+            if self._ble_sender:
+                threading.Timer(1.0, self._ble_sender.send_atack_command).start()
+
+            # attack送信の5秒後に /start を GET（ゴールから合計6秒後）
+            def _send_start_request():
+                try:
+                    urllib.request.urlopen("http://localhost:9000/start", timeout=5)
+                    self.get_logger().info("Start request sent (6s after goal)")
+                except Exception as e:
+                    self.get_logger().warning(f"Start request failed: {e}")
+            threading.Timer(6.0, _send_start_request).start()
+
 
             return
 
