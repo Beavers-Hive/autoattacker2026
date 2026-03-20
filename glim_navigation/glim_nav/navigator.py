@@ -3,6 +3,7 @@
 import math
 import threading
 import time as _time
+import urllib.request
 import numpy as np
 
 from .stanley import StanleyController
@@ -480,6 +481,7 @@ class Navigator(Node):
                         self._ble_sender.send_position_command(0.0, 0.0, 0.0)
                     else:
                         self._ble_sender.send_velocity(0.0, 0.0)
+                        
             with self._lock:
                 self._navigating = False
                 self._pos_state = "IDLE"
@@ -487,6 +489,17 @@ class Navigator(Node):
             self.get_logger().info(
                 f"Goal reached! ({reason}, dist={dist_to_goal:.2f}m, min={self._min_dist_to_goal:.2f}m)"
             )
+
+            # ゴール後に /sleep を3回 GET リクエスト（バックグラウンドで実行）
+            def _send_sleep_requests():
+                for i in range(3):
+                    try:
+                        urllib.request.urlopen("http://localhost:9001/sleep", timeout=5)
+                        self.get_logger().info(f"Sleep request {i+1}/3 sent")
+                    except Exception as e:
+                        self.get_logger().warning(f"Sleep request {i+1}/3 failed: {e}")
+            threading.Thread(target=_send_sleep_requests, daemon=True).start()
+
             return
 
         if self._nav_mode == "position":
