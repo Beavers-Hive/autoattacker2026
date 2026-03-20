@@ -5,6 +5,8 @@ import threading
 import time as _time
 import numpy as np
 
+from .stanley import StanleyController
+
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
@@ -23,11 +25,11 @@ def _twist_to_lr_rad_s(linear_x: float, angular_z: float, wheel_base: float, whe
 
 
 class Navigator(Node):
-    LOOKAHEAD = 0.6        # pure pursuit lookahead distance (m) — 長めにしてステアリングを穏やかに
+    LOOKAHEAD = 0.3        # pure pursuit lookahead distance (m)
     GOAL_TOLERANCE = 0.2   # close enough to declare arrival (m)
     MAX_LINEAR = 0.3       # m/s
     MAX_ANGULAR = 0.5      # rad/s — 最大旋回速度
-    SPEED_SCALE = 0.25     # 全体の速度スケール（1.0=100%, 0.25=約1/4）
+    SPEED_SCALE = 0.5     # 全体の速度スケール（1.0=100%, 0.25=約1/4）
     SWAP_LR = True         # True = 実機の左右が逆なら BLE の L,R を入れ替える
     RIGHT_WHEEL_REVERSED = True  # True = R にマイナスをかけて送る（逆取り付け対応）
     REVERSE_LEFT_RIGHT = True  # 左右逆なら True にすると角速度を反転
@@ -36,7 +38,7 @@ class Navigator(Node):
     DISPLAY_YAW_NEGATE = False
     FORWARD_SIGN = 1          # 直進だけ -1（向き合わせは合ってたので角速度にはかけない）
     WHEEL_BASE = 0.6       # m (左右車輪間距離: 実測 600mm)
-    WHEEL_RADIUS = 0.0508    # m (車輪半径: 直径 100mm)
+    WHEEL_RADIUS = 0.05     # m (車輪半径: 50mm)
     LIDAR_FORWARD_OFFSET = 0.3  # m (LiDAR は車軸中心の 300mm 前方に設置)
 
     # ポーズ平滑化・ジャンプ検知パラメータ
@@ -75,9 +77,10 @@ class Navigator(Node):
         self._last_replan_time = 0.0  # 最後にリプランした時刻
         self._planner = None          # PathPlanner (web_server から注入)
         self._prev_angle_err = None   # 前回の角度偏差（D項用）— None=初回
+        self._min_dist_to_goal = float('inf')  # ゴールへの最小距離（通り過ぎ検知用）
 
         # 位置制御用状態
-        self._nav_mode = "position"   # "position" or "velocity"
+        self._nav_mode = "velocity"   # "position" or "velocity" — デフォルトを velocity(Stanley法) に変更
         self._pos_state = "IDLE"      # "IDLE", "TURN", "FORWARD"
         self._pos_target = None       # 現在の目標(x, y)
         self._pos_start_pose = None   # アクション開始時の姿勢(x, y, yaw)
@@ -96,6 +99,9 @@ class Navigator(Node):
 
         self._wheel_base = wheel_base if wheel_base is not None else self.WHEEL_BASE
         self._wheel_radius = wheel_radius if wheel_radius is not None else self.WHEEL_RADIUS
+
+        # Stanley 経路追従コントローラ (現在未使用、将来の拡張用に保持)
+        # self._stanley = StanleyController([], k=1.0)
 
         self._ble_sender = None
         if enable_ble:
@@ -341,17 +347,21 @@ class Navigator(Node):
         """PathPlanner を注入。リプラン時に使用する。"""
         self._planner = planner
 
-    def set_path(self, waypoints: list[tuple[float, float]], goal: tuple[float, float] = None, mode: str = "position"):
+    def set_path(self, waypoints: list[tuple[float, float]], goal: tuple[float, float] = None, mode: str = "velocity"):
         with self._lock:
             self._path = list(waypoints)
             self._path_index = 0
             self._navigating = True
             self._prev_angle_err = None  # D項をリセット
+            self._min_dist_to_goal = float('inf')  # 通り過ぎ検知リセット
             self._nav_mode = mode
             self._pos_state = "TURN" # 位置制御なら最初からTURN
             self._pos_target = None
             self._pos_command_sent = False
             self._pos_cmd_time = 0.0
+
+            # Stanley コントローラにパスをセット
+            # self._stanley.set_path(list(waypoints))
             
             if goal is not None:
                 self._goal = goal
@@ -448,18 +458,32 @@ class Navigator(Node):
         goal_x, goal_y = goal_xy if goal_xy else path[-1]
         dist_to_goal = math.hypot(goal_x - x, goal_y - y)
 
-        if dist_to_goal < self.GOAL_TOLERANCE:
+        # ---- ゴール判定（通り過ぎ防止付き）----
+        # (1) 距離が許容範囲内 → 到着
+        # (2) 一度ゴール許容圏内に入った後、離れ始めた → 通り過ぎ → 停止
+        #     ※ 判定基準を GOAL_TOLERANCE*1.5 に絞り、リプラン時の逸脱と混同しない
+        self._min_dist_to_goal = min(self._min_dist_to_goal, dist_to_goal)
+        overshoot = (
+            self._min_dist_to_goal < self.GOAL_TOLERANCE * 1.5  # 許容圏付近まで来たことがある
+            and dist_to_goal > self._min_dist_to_goal + 0.05     # かつ 5cm以上離れ始めた
+        )
+        if dist_to_goal < self.GOAL_TOLERANCE or overshoot:
+            # ---- 割り込み停止: キュー破棄 → 停止命令を複数回送信 ----
             self.cmd_pub.publish(Twist())
             if self._ble_sender:
-                if self._nav_mode == "position":
-                    # 位置制御停止コマンド（0回転送って止める）
-                    self._ble_sender.send_position_command(0.0, 0.0, 0.0)
-                else:
-                    self._ble_sender.send_velocity(0.0, 0.0)
+                self._ble_sender.flush_queue()
+                for _ in range(3):  # 確実に停止させるため複数回送信
+                    if self._nav_mode == "position":
+                        self._ble_sender.send_position_command(0.0, 0.0, 0.0)
+                    else:
+                        self._ble_sender.send_velocity(0.0, 0.0)
             with self._lock:
                 self._navigating = False
                 self._pos_state = "IDLE"
-            self.get_logger().info("Goal reached!")
+            reason = "overshoot detected" if overshoot else "within tolerance"
+            self.get_logger().info(
+                f"Goal reached! ({reason}, dist={dist_to_goal:.2f}m, min={self._min_dist_to_goal:.2f}m)"
+            )
             return
 
         if self._nav_mode == "position":
@@ -648,139 +672,80 @@ class Navigator(Node):
         self._pos_start_pose = (x, y, yaw)
         self._pos_cmd_time = _time.monotonic()
 
-    # ---- Velocity-based continuous control ----
+    # ---- Velocity-based continuous control (simple pursuit) ----
+
+    PURSUIT_KP = 1.0  # 角度偏差への比例ゲイン (rad/s per rad)
 
     def _control_loop_velocity(self, x, y, yaw, path, dist_to_goal):
+        """Simple pursuit: ルックアヘッドターゲットへ向かって前進するだけ。"""
 
-        # ---- 最近傍ベースのルックアヘッド探索 ----
-        # まずパス全体から現在位置に最も近いウェイポイントを探す
+        # ---- パスからの逸脱チェック & リプラン ----
         min_dist_to_path = float('inf')
         nearest_idx = 0
         for i in range(len(path)):
-            px, py = path[i]
-            d = math.hypot(px - x, py - y)
+            d = math.hypot(path[i][0] - x, path[i][1] - y)
             if d < min_dist_to_path:
                 min_dist_to_path = d
                 nearest_idx = i
 
-        # パスからの逸脱が大きい場合はリプランをトリガー
+        goal_x, goal_y = path[-1]
         if min_dist_to_path > self.REPLAN_DEVIATION:
             self._try_replan(x, y, goal_x, goal_y)
 
-        # ゴール付近ではルックアヘッドを縮小して精度向上
-        effective_lookahead = min(self.LOOKAHEAD, dist_to_goal * 0.6)
-        effective_lookahead = max(effective_lookahead, 0.1)  # 最小 0.1m
+        # ---- ルックアヘッドターゲット探索 ----
+        effective_la = min(self.LOOKAHEAD, dist_to_goal * 0.6)
+        effective_la = max(effective_la, 0.15)
 
-        # 最近傍 index より先でルックアヘッド距離以上のポイントを探す
-        target = None
+        target = path[-1]
         for i in range(nearest_idx, len(path)):
-            px, py = path[i]
-            d = math.hypot(px - x, py - y)
-            if d >= effective_lookahead:
-                target = (px, py)
-                with self._lock:
-                    self._path_index = i
+            d = math.hypot(path[i][0] - x, path[i][1] - y)
+            if d >= effective_la:
+                target = path[i]
                 break
-        if target is None:
-            target = path[-1]
 
-        # ---- 角度偏差の計算 ----
+        with self._lock:
+            self._path_index = nearest_idx
+
+        # ---- ターゲットへの角度偏差 ----
         dx = target[0] - x
         dy = target[1] - y
         target_angle = math.atan2(dy, dx)
-        yaw_adjusted = yaw + self.POSE_YAW_OFFSET
-        angle_err = self._normalize_angle(target_angle - yaw_adjusted)
+        angle_err = self._normalize_angle(target_angle - (yaw + self.POSE_YAW_OFFSET))
 
-        # D項: 角度偏差の変化率（オーバーシュート抑制用）
-        if self._prev_angle_err is None:
-            # 初回は D 項をスキップ（巨大な偽の変化率を防ぐ）
-            angle_err_dot = 0.0
-        else:
-            angle_err_dot = self._normalize_angle(angle_err - self._prev_angle_err)
-        self._prev_angle_err = angle_err
+        # ---- 角速度: 単純な P 制御 ----
+        omega = self.PURSUIT_KP * angle_err
+        omega = float(np.clip(omega, -self.MAX_ANGULAR, self.MAX_ANGULAR))
 
-        # ---- 速度指令の計算（距離・角度に応じた適応制御） ----
+        # ---- 直進速度 ----
+        # 角度偏差が大きいほど減速 (最低 0.2)
+        angle_factor = max(0.2, math.cos(angle_err))
+        linear = self.MAX_LINEAR * angle_factor * self.SPEED_SCALE
+
         cmd = Twist()
-
-        # (1) 距離ベースの減速係数: ゴールに近づくにつれて 1.0 → MIN_LINEAR/MAX_LINEAR
-        if dist_to_goal < self.DECEL_DISTANCE:
-            # 距離比率を最低速度比率にクランプ
-            dist_ratio = max(dist_to_goal / self.DECEL_DISTANCE, self.MIN_LINEAR / self.MAX_LINEAR)
-        else:
-            dist_ratio = 1.0
-
-        # (ゴール近接時の角速度制限: 近づくほど旋回を緩めてオーバーシュート防止)
-        # ただし最低でも MAX_ANGULAR の 60% は旋回を許可
-        angular_limit = self.MAX_ANGULAR
-        if dist_to_goal < self.DECEL_DISTANCE:
-            angular_limit = max(
-                self.MAX_ANGULAR * (dist_to_goal / self.DECEL_DISTANCE),
-                self.MAX_ANGULAR * 0.6,  # 最低60%は旋回許可（30%だと弱すぎる）
-            )
-
-        # デッドゾーン: 角度偏差が十分小さい場合は旋回しない
-        if abs(angle_err) < self.ANGLE_DEAD_ZONE:
-            angle_err_for_cmd = 0.0
-        else:
-            angle_err_for_cmd = angle_err
-
-        if abs(angle_err) > self.TURN_IN_PLACE_THRESH:
-            # ---- ほぼその場旋回: 角度偏差が大きい ----
-            # その場旋回では angular_limit を制限しない（大きく回す必要がある）
-            angular_cmd = angle_err_for_cmd * self.ANGLE_GAIN_LARGE - angle_err_dot * self.ANGLE_D_GAIN
-            cmd.angular.z = np.clip(angular_cmd, -self.MAX_ANGULAR, self.MAX_ANGULAR)
-            # その場旋回では直進しない（壁への激突防止）
-            cmd.linear.x = 0.0
-        else:
-            # ---- 前進しつつ旋回 ----
-            # (2) 角度ベースの減速: 角度偏差が大きいほど直進速度を下げる
-            #     cos(angle_err) は偏差 0 で 1.0、±90° で 0.0
-            angle_factor = max(0.2, math.cos(angle_err))
-
-            cmd.linear.x = self.MAX_LINEAR * dist_ratio * angle_factor
-
-            # 直進速度の下限
-            cmd.linear.x = max(cmd.linear.x, self.MIN_LINEAR)
-
-            # PD制御
-            angular_cmd = angle_err_for_cmd * self.ANGLE_GAIN_SMALL - angle_err_dot * self.ANGLE_D_GAIN
-            cmd.angular.z = np.clip(angular_cmd, -angular_limit, angular_limit)
-
-        # SPEED_SCALE は直進速度にのみ適用（旋回速度は既に MAX_ANGULAR で制限済み）
-        scale = self.SPEED_SCALE
-        cmd.linear.x *= scale
-        # 旋回速度にはスケールをかけない — かけると旋回が弱すぎてフィードバックが効かない
-
+        cmd.linear.x = linear
+        cmd.angular.z = omega
         self.cmd_pub.publish(cmd)
+
+        # ---- BLE 送信 ----
         if self._ble_sender:
-            # ROS twist => 理想的な左右車輪の前進角速度(rad/s)
             omega_l, omega_r = _twist_to_lr_rad_s(
                 cmd.linear.x, cmd.angular.z,
                 self._wheel_base, self._wheel_radius,
             )
-            
-            # BLE送信仕様への完全マッピング:
-            # ユーザーの検証情報より:
-            # 1. BLEは (R, L) の順で速度を送る仕様
-            # 2. マイコン側で取り付け補正を行っているため (1, 1) で真っすぐ進む
-            # 3. (1, 2) つまり R=1, L=2 で右旋回する（左のほうが速いため）
-            # よって、そのまま (omega_r, omega_l) を送れば完璧に動作する
-            omega_l_out = omega_l
-            omega_r_out = omega_r
+            self._ble_sender.send_velocity(omega_r, omega_l)
 
-            # BLEへは (R, L) の順序で送るため、引数順を (R, L) にする
-            self._ble_sender.send_velocity(omega_r_out, omega_l_out)
-
-            # デバッグログ（1秒ごと）
             now_ns = self.get_clock().now().nanoseconds
-            if not hasattr(self, '_last_debug_ns') or (now_ns - self._last_debug_ns) > 1_000_000_000:
+            if not hasattr(self, '_last_debug_ns') or (now_ns - self._last_debug_ns) > 200_000_000:
                 self._last_debug_ns = now_ns
                 self.get_logger().info(
-                    f"NAV target=({target[0]:.2f},{target[1]:.2f}) "
+                    f"[pursuit] "
+                    f"tgt=({target[0]:.2f},{target[1]:.2f}) "
                     f"pose=({x:.2f},{y:.2f},yaw={math.degrees(yaw):.0f}°) "
-                    f"err={math.degrees(angle_err):.0f}° "
-                    f"cmd=(lin={cmd.linear.x:.3f},ang={cmd.angular.z:.3f}) "
-                    f"BLE=({omega_l_out:.2f},{omega_r_out:.2f})"
+                    f"target_angle={math.degrees(target_angle):.0f}° "
+                    f"a_err={math.degrees(angle_err):.0f}° "
+                    f"cmd=(v={cmd.linear.x:.3f},w={cmd.angular.z:.3f}) "
+                    f"BLE_send=(L={omega_l:.2f},R={omega_r:.2f}) "
+                    f"raw_yaw={math.degrees(yaw):.0f}° YAW_OFF={self.POSE_YAW_OFFSET}"
                 )
 
     # ---- Replan (auto re-route when off-path) ----
@@ -807,6 +772,7 @@ class Navigator(Node):
         with self._lock:
             self._path = list(new_path)
             self._path_index = 0
+            self._min_dist_to_goal = float('inf')  # リプラン時はオーバーシュート検知をリセット
         self._publish_path_viz(new_path)
         self.get_logger().info(f"Replanned: {len(new_path)} waypoints")
 

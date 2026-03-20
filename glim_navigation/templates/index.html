@@ -205,6 +205,19 @@
   .toast.info { background: rgba(79,143,247,0.15); border-color: var(--accent); }
   @keyframes slideIn { from { transform: translateY(-20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 
+  /* Edit panel */
+  .edit-panel { display:none; padding:10px 0 4px; }
+  .edit-action-bar { display:flex; gap:6px; margin-bottom:8px; }
+  .edit-action-btn {
+    flex:1; padding:7px 6px; border-radius:6px; border:none; cursor:pointer;
+    font-size:12px; font-weight:500; transition:all 0.15s;
+  }
+  .edit-action-btn.erase { background:var(--danger); color:#fff; }
+  .edit-action-btn.erase.inactive { background:transparent; color:var(--text-dim); border:1px solid var(--border); }
+  .edit-action-btn.restore { background:var(--success); color:#fff; }
+  .edit-action-btn.restore.inactive { background:transparent; color:var(--text-dim); border:1px solid var(--border); }
+  .edit-hint { font-size:11px; color:var(--text-dim); margin-bottom:8px; }
+
   /* Scrollbar */
   ::-webkit-scrollbar { width: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
@@ -246,6 +259,20 @@
       <div class="mode-btn" data-mode="start" onclick="setMode('start')">出発地</div>
       <div class="mode-btn" data-mode="save" onclick="setMode('save')">地点保存</div>
       <div class="mode-btn" data-mode="initpose" onclick="setMode('initpose')">初期位置</div>
+      <div class="mode-btn" data-mode="edit" onclick="setMode('edit')">地図編集</div>
+    </div>
+    <!-- 地図編集パネル（編集モード時のみ表示） -->
+    <div class="edit-panel" id="editPanel">
+      <div class="edit-action-bar">
+        <button class="edit-action-btn erase" id="btnEditErase" onclick="setEditAction('erase')">障害物を追加</button>
+        <button class="edit-action-btn restore inactive" id="btnEditRestore" onclick="setEditAction('restore')">通行可にする</button>
+      </div>
+      <div class="edit-hint" id="editHint">ドラッグで範囲を選択してください</div>
+      <div class="btn-group">
+        <button class="btn btn-primary" id="btnApplyEdit" onclick="applyMapEdit()" disabled>適用</button>
+        <button class="btn btn-outline" onclick="clearEditRect()">選択解除</button>
+        <button class="btn btn-outline" id="btnUndoEdit" onclick="undoMapEdit()">元に戻す</button>
+      </div>
     </div>
     <div class="panel-title">ナビゲーション設定</div>
     <div style="margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between;">
@@ -338,6 +365,12 @@ let robotPose = null;
 let savedPoints = [];
 let navigating = false;
 let showGrid = true;
+
+// Map edit state
+let editAction = 'erase';   // 'erase' | 'restore'
+let editRect = null;         // {x1,y1,x2,y2} world coords
+let editDragging = false;
+let editDragStart = null;    // world coords [wx, wy]
 
 // Initial pose drag state
 let initPoseDragging = false;
@@ -497,6 +530,30 @@ function draw() {
   if (goalWorld) {
     const [cx, cy] = worldToCanvas(goalWorld[0], goalWorld[1]);
     drawPinMarker(cx, cy, '#e5534b', '目的地');
+  }
+
+  // Edit rectangle overlay
+  if (mode === 'edit' && editRect) {
+    const [cx1, cy1] = worldToCanvas(editRect.x1, editRect.y1);
+    const [cx2, cy2] = worldToCanvas(editRect.x2, editRect.y2);
+    const rx = Math.min(cx1, cx2), ry = Math.min(cy1, cy2);
+    const rw = Math.abs(cx2 - cx1), rh = Math.abs(cy2 - cy1);
+    const rgb = editAction === 'erase' ? '229,83,75' : '63,185,80';
+    ctx.fillStyle = `rgba(${rgb},0.25)`;
+    ctx.fillRect(rx, ry, rw, rh);
+    ctx.strokeStyle = `rgba(${rgb},0.9)`;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 3]);
+    ctx.strokeRect(rx, ry, rw, rh);
+    ctx.setLineDash([]);
+    if (rw > 40 && rh > 20) {
+      const ww = Math.abs(editRect.x2 - editRect.x1).toFixed(2);
+      const wh = Math.abs(editRect.y2 - editRect.y1).toFixed(2);
+      ctx.font = 'bold 11px sans-serif';
+      ctx.fillStyle = '#fff';
+      ctx.textAlign = 'center';
+      ctx.fillText(`${ww}×${wh}m`, rx + rw / 2, ry + rh / 2);
+    }
   }
 
   // Robot
@@ -677,6 +734,17 @@ function updateScaleBar() {
 
 // Mouse events
 canvas.addEventListener('mousedown', (e) => {
+  // Edit mode: start rectangle selection
+  if (mode === 'edit' && e.button === 0 && !e.shiftKey) {
+    const rect = canvas.getBoundingClientRect();
+    const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
+    editDragging = true;
+    editDragStart = canvasToWorld(cx, cy);
+    editRect = {x1: editDragStart[0], y1: editDragStart[1], x2: editDragStart[0], y2: editDragStart[1]};
+    document.getElementById('btnApplyEdit').disabled = true;
+    e.preventDefault();
+    return;
+  }
   // Initial pose mode: left click starts drag for direction
   if (mode === 'initpose' && e.button === 0 && !e.shiftKey) {
     const rect = canvas.getBoundingClientRect();
@@ -699,6 +767,16 @@ canvas.addEventListener('mousedown', (e) => {
 });
 
 canvas.addEventListener('mousemove', (e) => {
+  if (editDragging) {
+    const rect = canvas.getBoundingClientRect();
+    const [wx, wy] = canvasToWorld(e.clientX - rect.left, e.clientY - rect.top);
+    editRect = {x1: editDragStart[0], y1: editDragStart[1], x2: wx, y2: wy};
+    const ww = Math.abs(editRect.x2 - editRect.x1).toFixed(2);
+    const wh = Math.abs(editRect.y2 - editRect.y1).toFixed(2);
+    document.getElementById('editHint').textContent = `選択中: ${ww}×${wh} m`;
+    draw();
+    return;
+  }
   if (initPoseDragging) {
     const rect = canvas.getBoundingClientRect();
     initPoseEnd = [e.clientX - rect.left, e.clientY - rect.top];
@@ -719,6 +797,18 @@ canvas.addEventListener('mousemove', (e) => {
 });
 
 canvas.addEventListener('mouseup', (e) => {
+  if (editDragging) {
+    editDragging = false;
+    if (editRect && Math.abs(editRect.x2 - editRect.x1) > 0.02 && Math.abs(editRect.y2 - editRect.y1) > 0.02) {
+      document.getElementById('btnApplyEdit').disabled = false;
+      document.getElementById('editHint').textContent = '「適用」ボタンで変更を保存';
+    } else {
+      editRect = null;
+      document.getElementById('editHint').textContent = 'ドラッグで範囲を選択してください';
+    }
+    draw();
+    return;
+  }
   if (initPoseDragging) {
     initPoseDragging = false;
     const rect = canvas.getBoundingClientRect();
@@ -747,7 +837,7 @@ canvas.addEventListener('mouseup', (e) => {
 
 canvas.addEventListener('click', (e) => {
   if (!meta) return;
-  if (mode === 'initpose') return; // handled by mousedown/mouseup
+  if (mode === 'initpose' || mode === 'edit') return; // handled by mousedown/mouseup
   const rect = canvas.getBoundingClientRect();
   const [wx, wy] = canvasToWorld(e.clientX - rect.left, e.clientY - rect.top);
 
@@ -880,6 +970,12 @@ function setMode(m) {
   document.querySelectorAll('.mode-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.mode === m);
   });
+  const ep = document.getElementById('editPanel');
+  ep.style.display = (m === 'edit') ? 'block' : 'none';
+  if (m !== 'edit') {
+    editRect = null;
+    editDragging = false;
+  }
 }
 
 // API calls
@@ -1057,6 +1153,75 @@ function toast(msg, type = 'info') {
   el.textContent = msg;
   container.appendChild(el);
   setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, 3000);
+}
+
+function setEditAction(action) {
+  editAction = action;
+  const eraseBtn = document.getElementById('btnEditErase');
+  const restoreBtn = document.getElementById('btnEditRestore');
+  if (action === 'erase') {
+    eraseBtn.className = 'edit-action-btn erase';
+    restoreBtn.className = 'edit-action-btn restore inactive';
+  } else {
+    eraseBtn.className = 'edit-action-btn erase inactive';
+    restoreBtn.className = 'edit-action-btn restore';
+  }
+  draw();
+}
+
+function clearEditRect() {
+  editRect = null;
+  document.getElementById('btnApplyEdit').disabled = true;
+  document.getElementById('editHint').textContent = 'ドラッグで範囲を選択してください';
+  draw();
+}
+
+async function applyMapEdit() {
+  if (!editRect) return;
+  const btn = document.getElementById('btnApplyEdit');
+  btn.disabled = true;
+  btn.textContent = '処理中...';
+  try {
+    const res = await fetch('/api/map_edit', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ action: editAction, regions: [editRect] })
+    });
+    const data = await res.json();
+    if (!data.ok) { toast('編集に失敗しました', 'error'); return; }
+    editRect = null;
+    document.getElementById('editHint').textContent = 'ドラッグで範囲を選択してください';
+    await reloadMap();
+    toast(editAction === 'erase' ? '障害物を追加しました' : '通行可能にしました', 'success');
+  } catch (err) {
+    toast('編集エラー: ' + err, 'error');
+  } finally {
+    btn.textContent = '適用';
+    btn.disabled = !editRect;
+  }
+}
+
+async function undoMapEdit() {
+  try {
+    const res = await fetch('/api/map_edit_undo', { method: 'POST' });
+    const data = await res.json();
+    if (!data.ok) { toast(data.error || '元に戻せませんでした', 'error'); return; }
+    await reloadMap();
+    toast('元に戻しました', 'success');
+  } catch (err) {
+    toast('Undo エラー: ' + err, 'error');
+  }
+}
+
+async function reloadMap() {
+  const blob = await fetch('/api/map_image?t=' + Date.now()).then(r => r.blob());
+  await new Promise(resolve => {
+    mapImage = new Image();
+    mapImage.onload = resolve;
+    mapImage.src = URL.createObjectURL(blob);
+  });
+  colorizedImage = colorizeMap(mapImage);
+  draw();
 }
 
 init();

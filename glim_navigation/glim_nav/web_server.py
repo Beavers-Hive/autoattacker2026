@@ -19,7 +19,7 @@ def create_app(navigator, map_dir: str) -> Flask:
     with open(meta_path) as f:
         meta = json.load(f)
 
-    nav_grid = np.load(meta["nav_grid"])
+    nav_grid = np.load(meta["nav_grid"]).copy()  # make writable for in-place edits
     
     cost_grid_path = meta.get("cost_grid")
     if cost_grid_path and Path(cost_grid_path).exists():
@@ -131,7 +131,75 @@ def create_app(navigator, map_dir: str) -> Flask:
             _persist_saved_points(map_dir, saved_points)
         return jsonify({"ok": True, "points": saved_points})
 
+    @app.route("/api/map_edit", methods=["POST"])
+    def map_edit():
+        """Edit map: mark a rectangular region as obstacle or free.
+        Body: {action: 'erase'|'restore', regions: [{x1,y1,x2,y2}, ...]}
+        """
+        data = request.json
+        action = data.get("action", "erase")  # 'erase'=add obstacle, 'restore'=remove
+        regions = data.get("regions", [])
+
+        h, w = nav_grid.shape
+        res = meta["resolution"]
+        ox, oy = meta["origin_x"], meta["origin_y"]
+
+        # Save undo snapshot before modifying
+        np.save(str(map_dir / "nav_grid_undo.npy"), nav_grid.copy())
+
+        for r in regions:
+            x1, y1 = float(r["x1"]), float(r["y1"])
+            x2, y2 = float(r["x2"]), float(r["y2"])
+
+            c1 = max(0, int((min(x1, x2) - ox) / res))
+            c2 = min(w, int((max(x1, x2) - ox) / res) + 1)
+            row1 = max(0, h - 1 - int((max(y1, y2) - oy) / res))
+            row2 = min(h, h - int((min(y1, y2) - oy) / res) + 1)
+
+            nav_grid[row1:row2, c1:c2] = 1 if action == "erase" else 0
+
+        new_cost = _rebuild_map_from_nav(nav_grid, meta)
+        planner.grid = nav_grid
+        planner.cost_grid = new_cost
+        return jsonify({"ok": True})
+
+    @app.route("/api/map_edit_undo", methods=["POST"])
+    def map_edit_undo():
+        """Undo the last map edit."""
+        undo_path = map_dir / "nav_grid_undo.npy"
+        if not undo_path.exists():
+            return jsonify({"ok": False, "error": "No undo data available"}), 400
+        undo_grid = np.load(str(undo_path)).copy()
+        nav_grid[:] = undo_grid
+        new_cost = _rebuild_map_from_nav(nav_grid, meta)
+        planner.grid = nav_grid
+        planner.cost_grid = new_cost
+        return jsonify({"ok": True})
+
     return app
+
+
+def _rebuild_map_from_nav(nav_grid: np.ndarray, meta: dict) -> np.ndarray:
+    """Rebuild map.png and cost_grid.npy from nav_grid. Returns new cost_grid."""
+    from scipy.ndimage import distance_transform_edt
+    from PIL import Image as PILImage
+
+    # PNG: obstacle=0, free=254
+    img_arr = np.where(nav_grid == 1, np.uint8(0), np.uint8(254))
+    PILImage.fromarray(img_arr).save(meta["image"])
+
+    # Cost grid: linear penalty near walls
+    res = meta["resolution"]
+    free_mask = (nav_grid == 0)
+    dist_m = distance_transform_edt(free_mask) * res
+    max_d = 0.6
+    cost = np.zeros(nav_grid.shape, dtype=np.float32)
+    pmask = (dist_m < max_d) & free_mask
+    cost[pmask] = (max_d - dist_m[pmask]) / max_d * 10.0
+
+    np.save(meta["cost_grid"], cost)
+    np.save(meta["nav_grid"], nav_grid)
+    return cost
 
 
 def _load_saved_points(map_dir: Path) -> list:

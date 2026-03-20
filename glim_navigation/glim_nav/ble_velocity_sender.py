@@ -139,6 +139,15 @@ async def _run_sender_loop(
             if elapsed < MIN_SEND_INTERVAL:
                 await asyncio.sleep(MIN_SEND_INTERVAL - elapsed)
 
+            # レート制限待ちの間に届いた新しいコマンドがあれば最新のものだけ使用（古い指令を破棄）
+            # ナビゲーターは 20 Hz でコマンドを追加するが BLE 送信は 10 Hz なので
+            # キューが溜まると不要な遞延が発生する。最新のみ使用することでフィードバックまでの遅延を正になくす。
+            while True:
+                try:
+                    payload = send_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
             data = payload.encode("utf-8")
             await client.write_gatt_char(write_char_uuid, data, response=False)
             last_write_time = time.monotonic()
