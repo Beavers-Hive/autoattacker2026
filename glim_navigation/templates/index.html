@@ -579,6 +579,10 @@
 				<span class="status-dot" id="dotGlim"></span>
 				<span id="txtGlim">位置推定品質: -</span>
 			</div>
+			<div class="status-row">
+				<span class="status-dot" id="dotMotor"></span>
+				<span id="txtMotor">モーター: -</span>
+			</div>
 		</div>
 		<div class="panel">
 			<div class="panel-title">モード</div>
@@ -610,7 +614,7 @@
 				<select id="navModeSelect"
 					style="background: var(--surface); color: var(--text); border: 1px solid var(--border); padding: 4px 8px; border-radius: 4px; font-size: 12px;">
 					<option value="position">Position (ステップ動作)</option>
-					<option value="velocity">Velocity (連続追従)</option>
+					<option value="velocity" selected>Velocity (連続追従)</option>
 				</select>
 			</div>
 			<div class="btn-group">
@@ -1402,6 +1406,19 @@
 						detail += ` ⚠ジャンプ拒否${gh.jump_count}回`;
 					}
 					txtGlim.textContent = detail;
+				}
+
+				// Motor velocity
+				const dotMotor = document.getElementById('dotMotor');
+				const txtMotor = document.getElementById('txtMotor');
+				if (s.motor) {
+					dotMotor.className = 'status-dot ok';
+					const l = s.motor.omega_l.toFixed(2);
+					const r = s.motor.omega_r.toFixed(2);
+					txtMotor.textContent = `モーター: L=${l} R=${r} rad/s`;
+				} else {
+					dotMotor.className = 'status-dot off';
+					txtMotor.textContent = 'モーター: 停止中';
 				}
 
 				updateButtons();

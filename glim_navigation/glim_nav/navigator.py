@@ -29,7 +29,7 @@ class Navigator(Node):
     GOAL_TOLERANCE = 0.2   # close enough to declare arrival (m)
     MAX_LINEAR = 0.3       # m/s
     MAX_ANGULAR = 0.5      # rad/s — 最大旋回速度
-    SPEED_SCALE = 0.5     # 全体の速度スケール（1.0=100%, 0.25=約1/4）
+    SPEED_SCALE = 1.0     # 全体の速度スケール（1.0=100%, 0.25=約1/4）
     SWAP_LR = True         # True = 実機の左右が逆なら BLE の L,R を入れ替える
     RIGHT_WHEEL_REVERSED = True  # True = R にマイナスをかけて送る（逆取り付け対応）
     REVERSE_LEFT_RIGHT = True  # 左右逆なら True にすると角速度を反転
@@ -104,6 +104,7 @@ class Navigator(Node):
         # self._stanley = StanleyController([], k=1.0)
 
         self._ble_sender = None
+        self._last_motor_cmd = None  # (omega_l, omega_r) rad/s
         if enable_ble:
             try:
                 from .ble_velocity_sender import BLEVelocitySender
@@ -430,6 +431,8 @@ class Navigator(Node):
             out["ble"] = self._ble_sender.get_status()
         else:
             out["ble"] = {"connected": False, "device": "AutoAttacker", "enabled": False}
+        mc = self._last_motor_cmd
+        out["motor"] = {"omega_l": round(mc[0], 3), "omega_r": round(mc[1], 3)} if mc else None
         return out
 
     # ---- Pure pursuit control (with progressive deceleration) ----
@@ -733,6 +736,7 @@ class Navigator(Node):
                 self._wheel_base, self._wheel_radius,
             )
             self._ble_sender.send_velocity(omega_r, omega_l)
+            self._last_motor_cmd = (omega_l, omega_r)
 
             now_ns = self.get_clock().now().nanoseconds
             if not hasattr(self, '_last_debug_ns') or (now_ns - self._last_debug_ns) > 200_000_000:
