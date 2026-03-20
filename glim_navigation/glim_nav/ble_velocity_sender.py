@@ -265,7 +265,7 @@ class BLEVelocitySender:
         """Send "s5" string to AutoAttacker. Thread-safe."""
         if not self._enabled or self._send_queue is None or self._loop is None:
             return
-        payload = f"s5"
+        payload = "s5"
         try:
             self._loop.call_soon_threadsafe(self._send_queue.put_nowait, payload)
         except Exception:
@@ -276,6 +276,15 @@ class BLEVelocitySender:
         if not self._enabled or self._send_queue is None or self._loop is None:
             return
         payload = f"p{r_rotations:.4f},{l_rotations:.4f},{speed_rad_s:.4f}"
+        try:
+            self._loop.call_soon_threadsafe(self._send_queue.put_nowait, payload)
+        except Exception:
+            pass
+    def send_position_command_back(self):
+        """Send "p-5,-5" string to AutoAttacker. Thread-safe."""
+        if not self._enabled or self._send_queue is None or self._loop is None:
+            return
+        payload = "p-5,-5"
         try:
             self._loop.call_soon_threadsafe(self._send_queue.put_nowait, payload)
         except Exception:

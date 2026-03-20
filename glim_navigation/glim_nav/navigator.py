@@ -501,6 +501,8 @@ class Navigator(Node):
             threading.Thread(target=_send_sleep_requests, daemon=True).start()
             if self._ble_sender:
                 threading.Timer(1.0, self._ble_sender.send_atack_command).start()
+                threading.Timer(3.0, self._ble_sender.send_position_command_back).start()
+                
 
             # attack送信の5秒後に /start を GET（ゴールから合計6秒後）
             def _send_start_request():
@@ -509,6 +511,7 @@ class Navigator(Node):
                     self.get_logger().info("Start request sent (6s after goal)")
                 except Exception as e:
                     self.get_logger().warning(f"Start request failed: {e}")
+            
             threading.Timer(6.0, _send_start_request).start()
 
 
