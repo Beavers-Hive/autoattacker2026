@@ -169,7 +169,7 @@ def points_to_occupancy_grid(
     output_dir: str,
     resolution: float = 0.05,
     z_min: float = 0.1,
-    z_max: float = 1.0,
+    z_max: float = 0.4,
     occupancy_thresh: int = 2,
 ) -> dict:
     """
@@ -324,7 +324,7 @@ def pcd_to_occupancy_grid(
     output_dir: str,
     resolution: float = 0.05,
     z_min: float = 0.1,
-    z_max: float = 1.0,
+    z_max: float = 0.4,
     occupancy_thresh: int = 2,
 ) -> dict:
     """Convert a PCD file to occupancy grid (convenience wrapper)."""
@@ -337,7 +337,7 @@ def glim_dump_to_occupancy_grid(
     output_dir: str,
     resolution: float = 0.05,
     z_min: float = 0.1,
-    z_max: float = 1.0,
+    z_max: float = 0.4,
     occupancy_thresh: int = 2,
 ) -> dict:
     """Convert a GLIM dump directory to occupancy grid."""

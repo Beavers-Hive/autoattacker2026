@@ -534,6 +534,31 @@
 			border: 1px solid var(--border);
 		}
 
+		.edit-tool-bar {
+			display: flex;
+			gap: 6px;
+			margin-bottom: 8px;
+		}
+
+		.edit-tool-btn {
+			flex: 1;
+			padding: 5px 6px;
+			border-radius: 6px;
+			border: 1px solid var(--border);
+			cursor: pointer;
+			font-size: 12px;
+			font-weight: 500;
+			transition: all 0.15s;
+			background: transparent;
+			color: var(--text-dim);
+		}
+
+		.edit-tool-btn.active {
+			background: var(--accent);
+			color: #fff;
+			border-color: var(--accent);
+		}
+
 		.edit-hint {
 			font-size: 11px;
 			color: var(--text-dim);
@@ -601,6 +626,16 @@
 						onclick="setEditAction('erase')">障害物を追加</button>
 					<button class="edit-action-btn restore inactive" id="btnEditRestore"
 						onclick="setEditAction('restore')">通行可にする</button>
+				</div>
+				<div class="edit-tool-bar">
+					<button class="edit-tool-btn active" id="btnToolRect" onclick="setEditTool('rect')">▭ 長方形</button>
+					<button class="edit-tool-btn" id="btnToolLine" onclick="setEditTool('line')">╱ 線</button>
+				</div>
+				<div id="lineWidthControl" style="display:none; margin-bottom:8px; font-size:12px;">
+					<label style="color:var(--text-dim);">線の太さ: <span id="lineWidthVal">0.3</span> m</label>
+					<input type="range" id="lineWidthSlider" min="0.1" max="2.0" step="0.1" value="0.3"
+						style="width:100%; margin-top:4px;"
+						oninput="editLineWidth=parseFloat(this.value); document.getElementById('lineWidthVal').textContent=parseFloat(this.value).toFixed(1);">
 				</div>
 				<div class="edit-hint" id="editHint">ドラッグで範囲を選択してください</div>
 				<div class="btn-group">
@@ -708,7 +743,10 @@
 
 		// Map edit state
 		let editAction = 'erase';   // 'erase' | 'restore'
+		let editTool = 'rect';       // 'rect' | 'line'
 		let editRect = null;         // {x1,y1,x2,y2} world coords
+		let editLine = null;         // {x1,y1,x2,y2} world coords (line mode)
+		let editLineWidth = 0.3;     // meters
 		let editDragging = false;
 		let editDragStart = null;    // world coords [wx, wy]
 
@@ -899,6 +937,42 @@
 					ctx.fillStyle = '#fff';
 					ctx.textAlign = 'center';
 					ctx.fillText(`${ww}×${wh}m`, rx + rw / 2, ry + rh / 2);
+				}
+			}
+
+			// Edit line overlay
+			if (mode === 'edit' && editLine) {
+				const [cx1, cy1] = worldToCanvas(editLine.x1, editLine.y1);
+				const [cx2, cy2] = worldToCanvas(editLine.x2, editLine.y2);
+				const rgb = editAction === 'erase' ? '229,83,75' : '63,185,80';
+				const widthPx = Math.max(3, editLineWidth / meta.resolution * scale);
+				// Fill band
+				ctx.beginPath();
+				ctx.moveTo(cx1, cy1);
+				ctx.lineTo(cx2, cy2);
+				ctx.strokeStyle = `rgba(${rgb},0.3)`;
+				ctx.lineWidth = widthPx;
+				ctx.lineCap = 'round';
+				ctx.setLineDash([]);
+				ctx.stroke();
+				// Outline
+				ctx.beginPath();
+				ctx.moveTo(cx1, cy1);
+				ctx.lineTo(cx2, cy2);
+				ctx.strokeStyle = `rgba(${rgb},0.95)`;
+				ctx.lineWidth = 2;
+				ctx.lineCap = 'round';
+				ctx.setLineDash([6, 3]);
+				ctx.stroke();
+				ctx.setLineDash([]);
+				// Length label
+				const lineDist = Math.hypot(cx2 - cx1, cy2 - cy1);
+				if (lineDist > 40) {
+					const len = Math.hypot(editLine.x2 - editLine.x1, editLine.y2 - editLine.y1).toFixed(2);
+					ctx.font = 'bold 11px sans-serif';
+					ctx.fillStyle = '#fff';
+					ctx.textAlign = 'center';
+					ctx.fillText(`${len} m`, (cx1 + cx2) / 2, (cy1 + cy2) / 2 - 8);
 				}
 			}
 
@@ -1119,13 +1193,19 @@
 
 		// Mouse events
 		canvas.addEventListener('mousedown', (e) => {
-			// Edit mode: start rectangle selection
+			// Edit mode: start rectangle or line selection
 			if (mode === 'edit' && e.button === 0 && !e.shiftKey) {
 				const rect = canvas.getBoundingClientRect();
 				const cx = e.clientX - rect.left, cy = e.clientY - rect.top;
 				editDragging = true;
 				editDragStart = canvasToWorld(cx, cy);
-				editRect = { x1: editDragStart[0], y1: editDragStart[1], x2: editDragStart[0], y2: editDragStart[1] };
+				if (editTool === 'rect') {
+					editRect = { x1: editDragStart[0], y1: editDragStart[1], x2: editDragStart[0], y2: editDragStart[1] };
+					editLine = null;
+				} else {
+					editLine = { x1: editDragStart[0], y1: editDragStart[1], x2: editDragStart[0], y2: editDragStart[1] };
+					editRect = null;
+				}
 				document.getElementById('btnApplyEdit').disabled = true;
 				e.preventDefault();
 				return;
@@ -1155,10 +1235,16 @@
 			if (editDragging) {
 				const rect = canvas.getBoundingClientRect();
 				const [wx, wy] = canvasToWorld(e.clientX - rect.left, e.clientY - rect.top);
-				editRect = { x1: editDragStart[0], y1: editDragStart[1], x2: wx, y2: wy };
-				const ww = Math.abs(editRect.x2 - editRect.x1).toFixed(2);
-				const wh = Math.abs(editRect.y2 - editRect.y1).toFixed(2);
-				document.getElementById('editHint').textContent = `選択中: ${ww}×${wh} m`;
+				if (editTool === 'rect') {
+					editRect = { x1: editDragStart[0], y1: editDragStart[1], x2: wx, y2: wy };
+					const ww = Math.abs(editRect.x2 - editRect.x1).toFixed(2);
+					const wh = Math.abs(editRect.y2 - editRect.y1).toFixed(2);
+					document.getElementById('editHint').textContent = `選択中: ${ww}×${wh} m`;
+				} else {
+					editLine = { x1: editDragStart[0], y1: editDragStart[1], x2: wx, y2: wy };
+					const len = Math.hypot(wx - editDragStart[0], wy - editDragStart[1]).toFixed(2);
+					document.getElementById('editHint').textContent = `線の長さ: ${len} m`;
+				}
 				draw();
 				return;
 			}
@@ -1184,12 +1270,22 @@
 		canvas.addEventListener('mouseup', (e) => {
 			if (editDragging) {
 				editDragging = false;
-				if (editRect && Math.abs(editRect.x2 - editRect.x1) > 0.02 && Math.abs(editRect.y2 - editRect.y1) > 0.02) {
-					document.getElementById('btnApplyEdit').disabled = false;
-					document.getElementById('editHint').textContent = '「適用」ボタンで変更を保存';
+				if (editTool === 'rect') {
+					if (editRect && Math.abs(editRect.x2 - editRect.x1) > 0.02 && Math.abs(editRect.y2 - editRect.y1) > 0.02) {
+						document.getElementById('btnApplyEdit').disabled = false;
+						document.getElementById('editHint').textContent = '「適用」ボタンで変更を保存';
+					} else {
+						editRect = null;
+						document.getElementById('editHint').textContent = 'ドラッグで範囲を選択してください';
+					}
 				} else {
-					editRect = null;
-					document.getElementById('editHint').textContent = 'ドラッグで範囲を選択してください';
+					if (editLine && Math.hypot(editLine.x2 - editLine.x1, editLine.y2 - editLine.y1) > 0.02) {
+						document.getElementById('btnApplyEdit').disabled = false;
+						document.getElementById('editHint').textContent = '「適用」ボタンで変更を保存';
+					} else {
+						editLine = null;
+						document.getElementById('editHint').textContent = 'ドラッグで線を引いてください';
+					}
 				}
 				draw();
 				return;
@@ -1606,35 +1702,55 @@
 			draw();
 		}
 
+		function setEditTool(tool) {
+			editTool = tool;
+			document.getElementById('btnToolRect').classList.toggle('active', tool === 'rect');
+			document.getElementById('btnToolLine').classList.toggle('active', tool === 'line');
+			document.getElementById('lineWidthControl').style.display = tool === 'line' ? 'block' : 'none';
+			clearEditRect();
+		}
+
 		function clearEditRect() {
 			editRect = null;
+			editLine = null;
 			document.getElementById('btnApplyEdit').disabled = true;
-			document.getElementById('editHint').textContent = 'ドラッグで範囲を選択してください';
+			const hint = editTool === 'line' ? 'ドラッグで線を引いてください' : 'ドラッグで範囲を選択してください';
+			document.getElementById('editHint').textContent = hint;
 			draw();
 		}
 
 		async function applyMapEdit() {
-			if (!editRect) return;
+			if (!editRect && !editLine) return;
 			const btn = document.getElementById('btnApplyEdit');
 			btn.disabled = true;
 			btn.textContent = '処理中...';
 			try {
+				let region;
+				if (editTool === 'rect' && editRect) {
+					region = { type: 'rect', ...editRect };
+				} else if (editTool === 'line' && editLine) {
+					region = { type: 'line', ...editLine, width: editLineWidth };
+				} else {
+					return;
+				}
 				const res = await fetch('/api/map_edit', {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ action: editAction, regions: [editRect] })
+					body: JSON.stringify({ action: editAction, regions: [region] })
 				});
 				const data = await res.json();
 				if (!data.ok) { toast('編集に失敗しました', 'error'); return; }
 				editRect = null;
-				document.getElementById('editHint').textContent = 'ドラッグで範囲を選択してください';
+				editLine = null;
+				const hint = editTool === 'line' ? 'ドラッグで線を引いてください' : 'ドラッグで範囲を選択してください';
+				document.getElementById('editHint').textContent = hint;
 				await reloadMap();
 				toast(editAction === 'erase' ? '障害物を追加しました' : '通行可能にしました', 'success');
 			} catch (err) {
 				toast('編集エラー: ' + err, 'error');
 			} finally {
 				btn.textContent = '適用';
-				btn.disabled = !editRect;
+				btn.disabled = !editRect && !editLine;
 			}
 		}
 

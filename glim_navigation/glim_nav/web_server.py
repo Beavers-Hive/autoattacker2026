@@ -137,8 +137,8 @@ def create_app(navigator, map_dir: str) -> Flask:
 
     @app.route("/api/map_edit", methods=["POST"])
     def map_edit():
-        """Edit map: mark a rectangular region as obstacle or free.
-        Body: {action: 'erase'|'restore', regions: [{x1,y1,x2,y2}, ...]}
+        """Edit map: mark a rectangular region or line as obstacle or free.
+        Body: {action: 'erase'|'restore', regions: [{type:'rect'|'line', x1,y1,x2,y2, [width]}, ...]}
         """
         data = request.json
         action = data.get("action", "erase")  # 'erase'=add obstacle, 'restore'=remove
@@ -152,15 +152,59 @@ def create_app(navigator, map_dir: str) -> Flask:
         np.save(str(map_dir / "nav_grid_undo.npy"), nav_grid.copy())
 
         for r in regions:
+            rtype = r.get("type", "rect")
             x1, y1 = float(r["x1"]), float(r["y1"])
             x2, y2 = float(r["x2"]), float(r["y2"])
 
-            c1 = max(0, int((min(x1, x2) - ox) / res))
-            c2 = min(w, int((max(x1, x2) - ox) / res) + 1)
-            row1 = max(0, h - 1 - int((max(y1, y2) - oy) / res))
-            row2 = min(h, h - int((min(y1, y2) - oy) / res) + 1)
+            if rtype == "line":
+                width_m = float(r.get("width", 0.3))
+                half_w = width_m / 2.0
 
-            nav_grid[row1:row2, c1:c2] = 1 if action == "erase" else 0
+                # Bounding box expanded by line half-width
+                bx_min = min(x1, x2) - half_w
+                bx_max = max(x1, x2) + half_w
+                by_min = min(y1, y2) - half_w
+                by_max = max(y1, y2) + half_w
+
+                c1 = max(0, int((bx_min - ox) / res))
+                c2 = min(w, int((bx_max - ox) / res) + 2)
+                row1 = max(0, h - 1 - int((by_max - oy) / res))
+                row2 = min(h, h - int((by_min - oy) / res) + 2)
+
+                if row1 >= row2 or c1 >= c2:
+                    continue
+
+                # World coords of cell centers in the bounding box
+                cols = np.arange(c1, c2)
+                rows_arr = np.arange(row1, row2)
+                wx = (cols + 0.5) * res + ox
+                wy = ((h - 1 - rows_arr) + 0.5) * res + oy
+                wx_grid, wy_grid = np.meshgrid(wx, wy)
+
+                # Distance from each cell center to the line segment
+                dx, dy = x2 - x1, y2 - y1
+                seg_len_sq = dx * dx + dy * dy
+                if seg_len_sq < 1e-12:
+                    dist = np.sqrt((wx_grid - x1) ** 2 + (wy_grid - y1) ** 2)
+                else:
+                    t = np.clip(
+                        ((wx_grid - x1) * dx + (wy_grid - y1) * dy) / seg_len_sq,
+                        0.0, 1.0
+                    )
+                    proj_x = x1 + t * dx
+                    proj_y = y1 + t * dy
+                    dist = np.sqrt((wx_grid - proj_x) ** 2 + (wy_grid - proj_y) ** 2)
+
+                mask = dist <= half_w
+                nav_grid[row1:row2, c1:c2][mask] = 1 if action == "erase" else 0
+
+            else:  # rect
+                c1 = max(0, int((min(x1, x2) - ox) / res))
+                c2 = min(w, int((max(x1, x2) - ox) / res) + 1)
+                row1 = max(0, h - 1 - int((max(y1, y2) - oy) / res))
+                row2 = min(h, h - int((min(y1, y2) - oy) / res) + 1)
+
+                nav_grid[row1:row2, c1:c2] = 1 if action == "erase" else 0
 
         new_cost = _rebuild_map_from_nav(nav_grid, meta)
         planner.grid = nav_grid
