@@ -59,6 +59,28 @@ class PathPlanner:
         path_world = [self.grid_to_world(px, py) for px, py in path_grid]
         return self._smooth_path(path_world)
 
+    def plan_via(
+        self,
+        start_world: tuple[float, float],
+        goal_world: tuple[float, float],
+        via_points: Optional[list[tuple[float, float]]] = None,
+    ) -> Optional[list[tuple[float, float]]]:
+        """経由地点を通る経路を計算。via_points の順に通過して goal へ到達する。"""
+        if not via_points:
+            return self.plan(start_world, goal_world)
+
+        chain = [start_world] + list(via_points) + [goal_world]
+        full_path: list[tuple[float, float]] = []
+        for i in range(len(chain) - 1):
+            segment = self.plan(chain[i], chain[i + 1])
+            if segment is None:
+                return None  # 途中の区間が到達不能
+            # 連結時に重複点を除去（前セグメントの終点 == 次セグメントの始点）
+            if full_path and segment:
+                segment = segment[1:]
+            full_path.extend(segment)
+        return full_path if full_path else None
+
     def _in_bounds(self, x: int, y: int) -> bool:
         return 0 <= x < self.width and 0 <= y < self.height
 

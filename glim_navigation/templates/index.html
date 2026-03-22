@@ -588,6 +588,7 @@
 			<div class="panel-title">モード</div>
 			<div class="mode-bar">
 				<div class="mode-btn active" data-mode="goal" onclick="setMode('goal')">目的地</div>
+				<div class="mode-btn" data-mode="via" onclick="setMode('via')">経由地</div>
 				<div class="mode-btn" data-mode="start" onclick="setMode('start')">出発地</div>
 				<div class="mode-btn" data-mode="save" onclick="setMode('save')">地点保存</div>
 				<div class="mode-btn" data-mode="initpose" onclick="setMode('initpose')">初期位置</div>
@@ -621,6 +622,9 @@
 				<button class="btn btn-primary" id="btnNavigate" onclick="startNavigation()" disabled>ナビ開始</button>
 				<button class="btn btn-outline" id="btnPlan" onclick="planOnly()" disabled>経路確認</button>
 				<button class="btn btn-danger" id="btnStop" onclick="stopNavigation()" disabled>停止</button>
+			</div>
+			<div class="btn-group">
+				<button class="btn btn-outline" id="btnClearVia" onclick="clearViaPoints()" style="display:none;">経由地クリア</button>
 			</div>
 		</div>
 		<div class="panel" style="flex:1; overflow:hidden; display:flex; flex-direction:column;">
@@ -699,6 +703,7 @@
 		let robotPose = null;
 		let savedPoints = [];
 		let navigating = false;
+		let viaPoints = [];  // [{x, y}, ...] — 経由地点リスト
 		let showGrid = true;
 
 		// Map edit state
@@ -860,6 +865,12 @@
 				const [cx, cy] = worldToCanvas(startWorld[0], startWorld[1]);
 				drawMarker(cx, cy, '#3fb950', 10, '出発');
 			}
+
+			// Via-point markers
+			viaPoints.forEach((vp, idx) => {
+				const [cx, cy] = worldToCanvas(vp.x, vp.y);
+				drawDiamondMarker(cx, cy, '#d29922', 10, `経由${idx + 1}`);
+			});
 
 			// Goal marker
 			if (goalWorld) {
@@ -1054,6 +1065,45 @@
 			}
 		}
 
+		function drawDiamondMarker(cx, cy, color, r, label) {
+			// Outer glow
+			ctx.beginPath();
+			ctx.moveTo(cx, cy - r - 4);
+			ctx.lineTo(cx + r + 4, cy);
+			ctx.lineTo(cx, cy + r + 4);
+			ctx.lineTo(cx - r - 4, cy);
+			ctx.closePath();
+			ctx.fillStyle = color + '33';
+			ctx.fill();
+
+			// Diamond
+			ctx.beginPath();
+			ctx.moveTo(cx, cy - r);
+			ctx.lineTo(cx + r, cy);
+			ctx.lineTo(cx, cy + r);
+			ctx.lineTo(cx - r, cy);
+			ctx.closePath();
+			ctx.fillStyle = color;
+			ctx.fill();
+			ctx.strokeStyle = '#fff';
+			ctx.lineWidth = 2;
+			ctx.stroke();
+
+			if (label) {
+				ctx.font = 'bold 11px sans-serif';
+				const tw = ctx.measureText(label).width;
+				const lx = cx - tw / 2 - 6;
+				const ly = cy - r - 18;
+				ctx.fillStyle = 'rgba(0,0,0,0.7)';
+				ctx.beginPath();
+				ctx.roundRect(lx, ly, tw + 12, 18, 4);
+				ctx.fill();
+				ctx.fillStyle = '#fff';
+				ctx.textAlign = 'center';
+				ctx.fillText(label, cx, cy - r - 5);
+			}
+		}
+
 		function updateScaleBar() {
 			if (!meta) return;
 			const pixelsPerMeter = scale / meta.resolution;
@@ -1181,6 +1231,11 @@
 				currentPath = null;
 				updateButtons();
 				toast(`目的地を設定: (${wx.toFixed(2)}, ${wy.toFixed(2)})`, 'info');
+			} else if (mode === 'via') {
+				viaPoints.push({ x: wx, y: wy });
+				currentPath = null;
+				updateViaButton();
+				toast(`経由地${viaPoints.length}を追加: (${wx.toFixed(2)}, ${wy.toFixed(2)})`, 'info');
 			} else if (mode === 'start') {
 				startWorld = [wx, wy];
 				toast(`出発地を設定: (${wx.toFixed(2)}, ${wy.toFixed(2)})`, 'info');
@@ -1314,25 +1369,37 @@
 		}
 
 		// API calls
+		function _buildViaParam() {
+			if (viaPoints.length === 0) return undefined;
+			return viaPoints.map(v => [v.x, v.y]);
+		}
+
 		async function planOnly() {
 			if (!goalWorld) return;
 			const body = { goal: goalWorld };
 			if (startWorld) body.start = startWorld;
+			const vp = _buildViaParam();
+			if (vp) body.via_points = vp;
 			const res = await fetch('/api/plan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 			const data = await res.json();
 			if (data.error) { toast(data.error, 'error'); return; }
 			currentPath = data.path;
-			toast(`経路計算完了: ${data.path.length} ウェイポイント`, 'success');
+			const viaLabel = viaPoints.length > 0 ? ` (経由地${viaPoints.length}箇所)` : '';
+			toast(`経路計算完了: ${data.path.length} ウェイポイント${viaLabel}`, 'success');
 			draw();
 		}
 
 		async function startNavigation() {
 			if (!goalWorld) return;
 			const modeVal = document.getElementById('navModeSelect').value;
-			const res = await fetch('/api/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ goal: goalWorld, mode: modeVal }) });
+			const body = { goal: goalWorld, mode: modeVal };
+			const vp = _buildViaParam();
+			if (vp) body.via_points = vp;
+			const res = await fetch('/api/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 			const data = await res.json();
 			if (data.error) { toast(data.error, 'error'); return; }
-			toast(`ナビゲーション開始 [${modeVal}]: ${data.waypoints} ウェイポイント`, 'success');
+			const viaLabel = viaPoints.length > 0 ? ` (経由地${viaPoints.length}箇所)` : '';
+			toast(`ナビゲーション開始 [${modeVal}]: ${data.waypoints} ウェイポイント${viaLabel}`, 'success');
 		}
 
 		async function stopNavigation() {
@@ -1430,6 +1497,25 @@
 			document.getElementById('btnNavigate').disabled = !goalWorld;
 			document.getElementById('btnPlan').disabled = !goalWorld;
 			document.getElementById('btnStop').disabled = !navigating;
+			updateViaButton();
+		}
+
+		function updateViaButton() {
+			const btn = document.getElementById('btnClearVia');
+			if (viaPoints.length > 0) {
+				btn.style.display = '';
+				btn.textContent = `経由地クリア (${viaPoints.length})`;
+			} else {
+				btn.style.display = 'none';
+			}
+		}
+
+		function clearViaPoints() {
+			viaPoints = [];
+			currentPath = null;
+			updateViaButton();
+			draw();
+			toast('経由地をクリアしました', 'info');
 		}
 
 		// Saved points
@@ -1465,7 +1551,10 @@
 		async function navigateToPoint(i) {
 			goalWorld = [savedPoints[i].x, savedPoints[i].y];
 			const modeVal = document.getElementById('navModeSelect').value;
-			const res = await fetch('/api/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ goal: goalWorld, mode: modeVal }) });
+			const body = { goal: goalWorld, mode: modeVal };
+			const vp = _buildViaParam();
+			if (vp) body.via_points = vp;
+			const res = await fetch('/api/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 			const data = await res.json();
 			if (data.error) { toast(data.error, 'error'); return; }
 			toast(`${savedPoints[i].name} へナビゲーション開始 [${modeVal}]`, 'success');

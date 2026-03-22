@@ -62,6 +62,7 @@ def create_app(navigator, map_dir: str) -> Flask:
         data = request.json
         start = data.get("start")
         goal = data.get("goal")
+        via_points_raw = data.get("via_points")  # [[x,y], ...]
 
         if start is None:
             s = navigator.get_state()
@@ -69,9 +70,10 @@ def create_app(navigator, map_dir: str) -> Flask:
                 return jsonify({"error": "Robot pose unknown. Move the robot or set start manually."}), 400
             start = [s["pose"][0], s["pose"][1]]
 
-        path = planner.plan(tuple(start), tuple(goal))
+        via_tuples = [tuple(v) for v in via_points_raw] if via_points_raw else None
+        path = planner.plan_via(tuple(start), tuple(goal), via_tuples)
         if path is None:
-            return jsonify({"error": "No valid path found. The goal may be inside an obstacle."}), 400
+            return jsonify({"error": "No valid path found. The goal or a via-point may be unreachable."}), 400
 
         return jsonify({"path": [{"x": p[0], "y": p[1]} for p in path]})
 
@@ -80,13 +82,15 @@ def create_app(navigator, map_dir: str) -> Flask:
         data = request.json
         goal = data.get("goal")
         mode = data.get("mode", "position")
+        via_points_raw = data.get("via_points")  # [[x,y], ...]
 
         s = navigator.get_state()
         if s["pose"] is None:
             return jsonify({"error": "Robot pose unknown."}), 400
 
         start = [s["pose"][0], s["pose"][1]]
-        path = planner.plan(tuple(start), tuple(goal))
+        via_tuples = [tuple(v) for v in via_points_raw] if via_points_raw else None
+        path = planner.plan_via(tuple(start), tuple(goal), via_tuples)
         if path is None:
             return jsonify({"error": "No valid path found."}), 400
 
