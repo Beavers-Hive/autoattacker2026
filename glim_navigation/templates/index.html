@@ -660,10 +660,21 @@
 			</div>
 			<div class="btn-group">
 				<button class="btn btn-outline" id="btnClearVia" onclick="clearViaPoints()" style="display:none;">経由地クリア</button>
+				<button class="btn btn-outline" id="btnSaveRoute" onclick="showSaveRouteDialog()" style="display:none;">経路保存</button>
 			</div>
 		</div>
 		<div class="panel" style="flex:1; overflow:hidden; display:flex; flex-direction:column;">
-			<div class="panel-title">保存した場所</div>
+			<div class="panel-title">保存した経路</div>
+			<div class="point-list" id="routeList"></div>
+			<div class="save-dialog" id="saveRouteDialog">
+				<input type="text" id="saveRouteName" placeholder="経路の名前..."
+					onkeydown="if(event.key==='Enter')confirmSaveRoute()">
+				<div class="btn-group">
+					<button class="btn btn-primary" onclick="confirmSaveRoute()">保存</button>
+					<button class="btn btn-outline" onclick="cancelSaveRoute()">キャンセル</button>
+				</div>
+			</div>
+			<div class="panel-title" style="margin-top:12px;">保存した場所</div>
 			<div class="point-list" id="pointList"></div>
 			<div class="save-dialog" id="saveDialog">
 				<input type="text" id="saveName" placeholder="場所の名前..."
@@ -737,6 +748,7 @@
 		let currentPath = null;
 		let robotPose = null;
 		let savedPoints = [];
+		let savedRoutes = [];
 		let navigating = false;
 		let viaPoints = [];  // [{x, y}, ...] — 経由地点リスト
 		let showGrid = true;
@@ -762,13 +774,15 @@
 		let lastOffsetX, lastOffsetY;
 
 		async function init() {
-			const [metaRes, imgBlob, ptsRes] = await Promise.all([
+			const [metaRes, imgBlob, ptsRes, routesRes] = await Promise.all([
 				fetch('/api/map_meta').then(r => r.json()),
 				fetch('/api/map_image').then(r => r.blob()),
 				fetch('/api/saved_points').then(r => r.json()),
+				fetch('/api/saved_routes').then(r => r.json()),
 			]);
 			meta = metaRes;
 			savedPoints = ptsRes;
+			savedRoutes = routesRes;
 
 			mapImage = new Image();
 			mapImage.onload = () => {
@@ -776,6 +790,7 @@
 				fitMap();
 				draw();
 				renderPointList();
+				renderRouteList();
 			};
 			mapImage.src = URL.createObjectURL(imgBlob);
 
@@ -1598,6 +1613,12 @@
 
 		function updateViaButton() {
 			const btn = document.getElementById('btnClearVia');
+			const btnSave = document.getElementById('btnSaveRoute');
+			if (viaPoints.length > 0 || goalWorld) {
+				btnSave.style.display = '';
+			} else {
+				btnSave.style.display = 'none';
+			}
 			if (viaPoints.length > 0) {
 				btn.style.display = '';
 				btn.textContent = `経由地クリア (${viaPoints.length})`;
@@ -1612,6 +1633,89 @@
 			updateViaButton();
 			draw();
 			toast('経由地をクリアしました', 'info');
+		}
+
+		// Saved routes
+		function renderRouteList() {
+			const list = document.getElementById('routeList');
+			if (savedRoutes.length === 0) {
+				list.innerHTML = '<div style="color:var(--text-dim);font-size:13px;padding:8px;">保存した経路はありません。目的地を設定後「経路保存」で追加できます。</div>';
+				return;
+			}
+			list.innerHTML = savedRoutes.map((rt, i) => {
+				const viaCount = rt.via_points ? rt.via_points.length : 0;
+				const viaLabel = viaCount > 0 ? ` · 経由${viaCount}` : '';
+				const goalStr = `(${rt.goal[0].toFixed(1)}, ${rt.goal[1].toFixed(1)})`;
+				return `
+		<div class="point-item" onclick="loadRoute(${i})">
+			<div>
+				<div class="name">${rt.name}</div>
+				<div class="coords">目的地${goalStr}${viaLabel}</div>
+			</div>
+			<div class="actions">
+				<button onclick="event.stopPropagation();navigateRoute(${i})" title="この経路でナビ">&#9654;</button>
+				<button onclick="event.stopPropagation();deleteRoute(${i})" title="削除">&times;</button>
+			</div>
+		</div>`;
+			}).join('');
+		}
+
+		function loadRoute(i) {
+			const rt = savedRoutes[i];
+			goalWorld = rt.goal;
+			viaPoints = (rt.via_points || []).map(v => ({ x: v[0], y: v[1] }));
+			currentPath = null;
+			setMode('goal');
+			updateButtons();
+			draw();
+			toast(`経路を読み込み: ${rt.name}`, 'info');
+		}
+
+		async function navigateRoute(i) {
+			const rt = savedRoutes[i];
+			goalWorld = rt.goal;
+			viaPoints = (rt.via_points || []).map(v => ({ x: v[0], y: v[1] }));
+			const modeVal = document.getElementById('navModeSelect').value;
+			const body = { goal: goalWorld, mode: modeVal };
+			const vp = _buildViaParam();
+			if (vp) body.via_points = vp;
+			const res = await fetch('/api/navigate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+			const data = await res.json();
+			if (data.error) { toast(data.error, 'error'); return; }
+			updateButtons();
+			draw();
+			toast(`${rt.name} へナビゲーション開始`, 'success');
+		}
+
+		async function deleteRoute(i) {
+			await fetch(`/api/saved_routes/${i}`, { method: 'DELETE' });
+			savedRoutes.splice(i, 1);
+			renderRouteList();
+			draw();
+		}
+
+		function showSaveRouteDialog() {
+			if (!goalWorld) { toast('目的地を先に設定してください', 'error'); return; }
+			document.getElementById('saveRouteDialog').classList.add('show');
+			document.getElementById('saveRouteName').value = '';
+			document.getElementById('saveRouteName').focus();
+		}
+
+		async function confirmSaveRoute() {
+			const name = document.getElementById('saveRouteName').value.trim() || `経路 ${savedRoutes.length + 1}`;
+			const body = { name, goal: goalWorld };
+			const vp = _buildViaParam();
+			if (vp) body.via_points = vp;
+			const res = await fetch('/api/saved_routes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+			const data = await res.json();
+			savedRoutes = data.routes;
+			renderRouteList();
+			cancelSaveRoute();
+			toast(`経路保存: ${name}`, 'success');
+		}
+
+		function cancelSaveRoute() {
+			document.getElementById('saveRouteDialog').classList.remove('show');
 		}
 
 		// Saved points

@@ -37,6 +37,7 @@ def create_app(navigator, map_dir: str) -> Flask:
     app = Flask(__name__, template_folder=str(template_dir), static_folder=str(static_dir))
 
     saved_points = _load_saved_points(map_dir)
+    saved_routes = _load_saved_routes(map_dir)
 
     @app.route("/")
     def index():
@@ -134,6 +135,30 @@ def create_app(navigator, map_dir: str) -> Flask:
             saved_points.pop(idx)
             _persist_saved_points(map_dir, saved_points)
         return jsonify({"ok": True, "points": saved_points})
+
+    @app.route("/api/saved_routes")
+    def get_saved_routes():
+        return jsonify(saved_routes)
+
+    @app.route("/api/saved_routes", methods=["POST"])
+    def save_route():
+        data = request.json
+        name = data.get("name", f"Route {len(saved_routes) + 1}")
+        route = {
+            "name": name,
+            "goal": data["goal"],            # [x, y]
+            "via_points": data.get("via_points", []),  # [[x,y], ...]
+        }
+        saved_routes.append(route)
+        _persist_saved_routes(map_dir, saved_routes)
+        return jsonify({"ok": True, "routes": saved_routes})
+
+    @app.route("/api/saved_routes/<int:idx>", methods=["DELETE"])
+    def delete_route(idx):
+        if 0 <= idx < len(saved_routes):
+            saved_routes.pop(idx)
+            _persist_saved_routes(map_dir, saved_routes)
+        return jsonify({"ok": True, "routes": saved_routes})
 
     @app.route("/api/map_edit", methods=["POST"])
     def map_edit():
@@ -261,3 +286,16 @@ def _load_saved_points(map_dir: Path) -> list:
 def _persist_saved_points(map_dir: Path, points: list):
     with open(map_dir / "saved_points.json", "w") as f:
         json.dump(points, f, indent=2)
+
+
+def _load_saved_routes(map_dir: Path) -> list:
+    p = map_dir / "saved_routes.json"
+    if p.exists():
+        with open(p) as f:
+            return json.load(f)
+    return []
+
+
+def _persist_saved_routes(map_dir: Path, routes: list):
+    with open(map_dir / "saved_routes.json", "w") as f:
+        json.dump(routes, f, indent=2)
