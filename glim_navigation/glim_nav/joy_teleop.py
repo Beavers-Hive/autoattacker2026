@@ -15,7 +15,7 @@ class JoyTeleop(Node):
     """ROS2 node: joy stick → differential drive BLE commands."""
 
     # ---- Tuning parameters ----
-    MAX_SPEED = 3.0       # 最大車輪角速度 (rad/s)
+    MAX_SPEED = 15   # 最大車輪角速度 (rad/s)
     DEADZONE = 0.1        # スティックのデッドゾーン（0〜1）
     # 通常: axes[1]=左スティックY（前後）、axes[0]=左スティックX（左右）
     AXIS_LINEAR = 1       # 前後軸のインデックス

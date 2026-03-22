@@ -45,32 +45,34 @@ def cmd_record(args):
 
     # ---- Joy node を起動 ----
     joy_proc = None
-    try:
-        joy_cmd = ["ros2", "run", "joy", "joy_node"]
-        print(f"\nStarting joy node: {' '.join(joy_cmd)}")
-        joy_proc = subprocess.Popen(joy_cmd, env=env)
-        time.sleep(0.5)
-        if joy_proc.poll() is not None:
-            print("  WARNING: joy_node failed to start")
-            joy_proc = None
-        else:
-            print(f"  Joy node started (PID {joy_proc.pid})")
-    except Exception as e:
-        print(f"  WARNING: Could not start joy_node: {e}")
+    joy_teleop_node = None
+    if not getattr(args, "no_joy", False):
+        try:
+            joy_cmd = ["ros2", "run", "joy", "joy_node"]
+            print(f"\nStarting joy node: {' '.join(joy_cmd)}")
+            joy_proc = subprocess.Popen(joy_cmd, env=env)
+            time.sleep(0.5)
+            if joy_proc.poll() is not None:
+                print("  WARNING: joy_node failed to start")
+                joy_proc = None
+            else:
+                print(f"  Joy node started (PID {joy_proc.pid})")
+        except Exception as e:
+            print(f"  WARNING: Could not start joy_node: {e}")
 
     # ---- JoyTeleop ROS2 node を起動 (BLE 経由で差動二輪を操縦) ----
-    import rclpy
-    joy_teleop_node = None
-    ros_thread = None
-    try:
-        rclpy.init()
-        from .joy_teleop import JoyTeleop
-        joy_teleop_node = JoyTeleop()
-        ros_thread = threading.Thread(target=_spin_ros, args=(joy_teleop_node,), daemon=True)
-        ros_thread.start()
-        print("  JoyTeleop node started (BLE differential drive)")
-    except Exception as e:
-        print(f"  WARNING: JoyTeleop failed to start: {e}")
+    # import rclpy
+    # joy_teleop_node = None
+    # ros_thread = None
+    # try:
+    #     rclpy.init()
+    #     from .joy_teleop import JoyTeleop
+    #     joy_teleop_node = JoyTeleop()
+    #     ros_thread = threading.Thread(target=_spin_ros, args=(joy_teleop_node,), daemon=True)
+    #     ros_thread.start()
+    #     print("  JoyTeleop node started (BLE differential drive)")
+    # except Exception as e:
+    #     print(f"  WARNING: JoyTeleop failed to start: {e}")
 
     print(f"\nStarting GLIM: {' '.join(glim_cmd)}\n")
     print("  ** Keep the robot STATIONARY for the first 5 seconds **")
@@ -343,6 +345,8 @@ def main():
                         help="Height filter lower bound in meters (default: 0.05)")
     p_rec.add_argument("--z-max", type=float, default=1.5,
                         help="Height filter upper bound in meters (default: 1.5)")
+    p_rec.add_argument("--no-joy", action="store_true",
+                        help="Do not start joy node during recording")
 
     # Convert
     p_conv = sub.add_parser("convert", help="Convert a PCD file or GLIM dump dir to 2D occupancy grid")
@@ -368,6 +372,8 @@ def main():
     p_auto.add_argument("--port", type=int, default=5000)
     p_auto.add_argument("--force-record", action="store_true",
                         help="Force re-recording even if a map already exists")
+    p_auto.add_argument("--no-joy", action="store_true",
+                        help="Do not start joy node during recording")
 
     args = parser.parse_args()
     if args.command is None:

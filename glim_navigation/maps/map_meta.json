@@ -3,10 +3,10 @@
   "nav_grid": "/home/beaver/glim_test/glim_navigation/maps/nav_grid.npy",
   "cost_grid": "/home/beaver/glim_test/glim_navigation/maps/cost_grid.npy",
   "resolution": 0.05,
-  "origin_x": -1.8460259349778658,
-  "origin_y": -1.232457033107004,
-  "width": 233,
-  "height": 89,
+  "origin_x": -36.851974746368626,
+  "origin_y": -39.99287702911232,
+  "width": 1340,
+  "height": 1539,
   "z_min": 0.05,
   "z_max": 1.5
 }
