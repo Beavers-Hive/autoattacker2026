@@ -77,6 +77,7 @@ class Navigator(Node):
         self._last_pose_warn_time = 0
         self._last_replan_time = 0.0  # 最後にリプランした時刻
         self._planner = None          # PathPlanner (web_server から注入)
+        self._via_points = None       # 経由地点リスト [(x,y), ...] — リプラン時に保持
         self._prev_angle_err = None   # 前回の角度偏差（D項用）— None=初回
         self._min_dist_to_goal = float('inf')  # ゴールへの最小距離（通り過ぎ検知用）
 
@@ -349,7 +350,7 @@ class Navigator(Node):
         """PathPlanner を注入。リプラン時に使用する。"""
         self._planner = planner
 
-    def set_path(self, waypoints: list[tuple[float, float]], goal: tuple[float, float] = None, mode: str = "velocity"):
+    def set_path(self, waypoints: list[tuple[float, float]], goal: tuple[float, float] = None, mode: str = "velocity", via_points=None):
         with self._lock:
             self._path = list(waypoints)
             self._path_index = 0
@@ -361,6 +362,7 @@ class Navigator(Node):
             self._pos_target = None
             self._pos_command_sent = False
             self._pos_cmd_time = 0.0
+            self._via_points = list(via_points) if via_points else None
 
             # Stanley コントローラにパスをセット
             # self._stanley.set_path(list(waypoints))
@@ -711,9 +713,14 @@ class Navigator(Node):
         """Simple pursuit: ルックアヘッドターゲットへ向かって前進するだけ。"""
 
         # ---- パスからの逸脱チェック & リプラン ----
+        # nearest_idx は前回のインデックス付近のみ探索（前方 + 少し後方）
+        # → 経由地点を飛ばして後方のセグメントにジャンプするのを防止
+        current_idx = self._path_index
+        lookback = 5  # 後方5ポイントまで
+        search_start = max(0, current_idx - lookback)
         min_dist_to_path = float('inf')
-        nearest_idx = 0
-        for i in range(len(path)):
+        nearest_idx = current_idx
+        for i in range(search_start, len(path)):
             d = math.hypot(path[i][0] - x, path[i][1] - y)
             if d < min_dist_to_path:
                 min_dist_to_path = d
@@ -783,7 +790,7 @@ class Navigator(Node):
     # ---- Replan (auto re-route when off-path) ----
 
     def _try_replan(self, x: float, y: float, gx: float, gy: float):
-        """パスから大きく外れた時に自動リプランを試みる。"""
+        """パスから大きく外れた時に自動リプランを試みる。経由地点を保持。"""
         now = _time.monotonic()
         if now - self._last_replan_time < self.REPLAN_INTERVAL:
             return  # 頻度制限
@@ -792,7 +799,21 @@ class Navigator(Node):
         self._last_replan_time = now
 
         try:
-            new_path = self._planner.plan((x, y), (gx, gy))
+            # 経由地点が設定されている場合、未通過の経由地点を通るルートでリプラン
+            remaining_via = None
+            if self._via_points:
+                remaining_via = []
+                for vp in self._via_points:
+                    # 現在位置よりゴールに近い経由地点のみ残す
+                    d_via_to_goal = math.hypot(vp[0] - gx, vp[1] - gy)
+                    d_robot_to_via = math.hypot(vp[0] - x, vp[1] - y)
+                    # 経由地点がまだ前方にある（ロボットから離れている or ゴールまでの距離が遠い）
+                    if d_robot_to_via > self.GOAL_TOLERANCE * 2:
+                        remaining_via.append(vp)
+                if not remaining_via:
+                    remaining_via = None
+
+            new_path = self._planner.plan_via((x, y), (gx, gy), remaining_via)
         except Exception as e:
             self.get_logger().warning(f"Replan failed: {e}")
             return
@@ -806,7 +827,8 @@ class Navigator(Node):
             self._path_index = 0
             self._min_dist_to_goal = float('inf')  # リプラン時はオーバーシュート検知をリセット
         self._publish_path_viz(new_path)
-        self.get_logger().info(f"Replanned: {len(new_path)} waypoints")
+        via_info = f" (via {len(remaining_via)}pts)" if remaining_via else ""
+        self.get_logger().info(f"Replanned: {len(new_path)} waypoints{via_info}")
 
     @staticmethod
     def _normalize_angle(a: float) -> float:

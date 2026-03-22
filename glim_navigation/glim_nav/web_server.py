@@ -95,7 +95,7 @@ def create_app(navigator, map_dir: str) -> Flask:
         if path is None:
             return jsonify({"error": "No valid path found."}), 400
 
-        navigator.set_path(path, goal=tuple(goal), mode=mode)
+        navigator.set_path(path, goal=tuple(goal), mode=mode, via_points=via_tuples)
         return jsonify({"ok": True, "waypoints": len(path), "mode": mode})
 
     @app.route("/api/stop", methods=["POST"])
